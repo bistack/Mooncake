@@ -3055,10 +3055,10 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
         // bucket id to one worker's ring. Pages beyond the ring depth wait
         // in the chunk and flow in as CQEs free slots, so the ring never
         // drains between buckets; a ring mixes the files routed to its
-        // worker. The bucket file opens lazily on the first queued page and
-        // bounce scratch allocates per queued page, freeing at its retire,
-        // so memory tracks the in-flight depth. Bucket guards and
-        // destination spans stay alive until SubmitAndWait returns.
+        // worker. The bucket file opens lazily on the first queued page, and
+        // the scratch of the chunk is released once SubmitAndWait returns.
+        // Bucket guards and destination spans stay alive until then too.
+        using BounceBuffer = std::unique_ptr<void, decltype(&std::free)>;
         struct BucketReadContext {
             std::shared_ptr<StorageFile> file;
             int fd = -1;
@@ -3074,6 +3074,10 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
                 size_t min_required;
             };
             std::vector<Page> pages;
+            // Aligned scratch of the pages whose block-grid window is not
+            // exactly their destination. Freed with the chunk, after the
+            // last page retire.
+            std::vector<BounceBuffer> scratch;
         };
         UringIoScheduler::PendingBatch pending;
         for (const auto& [bucket_id, read_plans] : bucket_read_plans) {
@@ -3089,13 +3093,15 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
             }
             post->bucket->path = filepath_res.value();
 
-            // Zero-copy: every destination is 4 KiB aligned (client buffer
-            // allocator / bench posix_memalign), so the block-grid window is
-            // read straight into the destination; the value lands at
-            // destination + offset_in_buffer and retire() just republishes
-            // that pointer — no bounce, no copy. The caller's buffer needs
-            // < 4 KiB slack on both sides of the value (bench allocates
-            // value_size + 8192).
+            // A page whose block-grid window is exactly its destination (both
+            // edges on the block grid, destination 4 KiB aligned) is read
+            // straight into the caller's buffer. Every other page is read
+            // into aligned scratch and only the requested bytes are copied:
+            // a direct read of the window into the destination would write the
+            // head and tail padding past the caller's Slice and would land the
+            // value at destination + offset_in_buffer. The caller's buffer is
+            // only known to hold the requested bytes, and the destination
+            // pointer is never republished.
             post->descs.reserve(read_plans.size());
             post->pages.reserve(read_plans.size());
             for (const auto& plan : read_plans) {
@@ -3112,11 +3118,24 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
                     align_down(actual_offset, kDirectIOAlignment);
                 int64_t aligned_end = static_cast<int64_t>(align_up(
                     static_cast<size_t>(data_end), kDirectIOAlignment));
+                size_t aligned_size =
+                    static_cast<size_t>(aligned_end - aligned_offset);
                 size_t offset_in_buffer =
                     static_cast<size_t>(actual_offset - aligned_offset);
-                post->descs.push_back(UringFile::ReadDesc{
-                    dest, static_cast<size_t>(aligned_end - aligned_offset),
-                    aligned_offset});
+                void* target = plan.dest_slice.ptr;
+                if (offset_in_buffer != 0 ||
+                    aligned_size != plan.dest_slice.size) {
+                    void* buffer = nullptr;
+                    if (posix_memalign(&buffer, kDirectIOAlignment,
+                                       aligned_size) != 0) {
+                        return tl::make_unexpected(
+                            ErrorCode::NO_AVAILABLE_HANDLE);
+                    }
+                    post->scratch.emplace_back(buffer, &std::free);
+                    target = buffer;
+                }
+                post->descs.push_back(
+                    UringFile::ReadDesc{target, aligned_size, aligned_offset});
                 post->pages.push_back(
                     {&plan, offset_in_buffer,
                      offset_in_buffer + plan.dest_slice.size});
@@ -3177,11 +3196,14 @@ tl::expected<void, ErrorCode> BucketStorageBackend::ReadBucketValues(
                     desc.error = ErrorCode::FILE_READ_FAIL;
                     return ErrorCode::FILE_READ_FAIL;
                 }
-                // Zero-copy: the block-grid window was read straight into
-                // the caller's buffer; republish the value pointer with the
-                // in-block offset.
-                plan.destination->slice.ptr =
-                    static_cast<char*>(desc.buf) + page.offset_in_buffer;
+                if (desc.buf != plan.dest_slice.ptr) {
+                    // The window landed in scratch: copy only the requested
+                    // bytes, leaving the rest of the caller's buffer alone.
+                    std::memcpy(plan.dest_slice.ptr,
+                                static_cast<const char*>(desc.buf) +
+                                    page.offset_in_buffer,
+                                plan.dest_slice.size);
+                }
                 return std::nullopt;
             };
 

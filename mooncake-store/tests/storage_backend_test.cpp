@@ -8038,6 +8038,8 @@ TEST_F(StorageBackendTest, HybridReadPreservesDestinationBounds) {
     std::unordered_map<std::string, Slice> load{
         {key, {destination, kValueSize}}};
     ASSERT_TRUE(backend.BatchLoad(load));
+    // The caller's destination pointer and everything around it stay as is.
+    ASSERT_EQ(load.at(key).ptr, destination);
     EXPECT_EQ(std::memcmp(load.at(key).ptr, value.data(), kValueSize), 0);
     const auto destination_address = reinterpret_cast<uintptr_t>(destination);
     for (size_t i = 0; i < storage.size(); ++i) {
@@ -8048,6 +8050,66 @@ TEST_F(StorageBackendTest, HybridReadPreservesDestinationBounds) {
         }
         ASSERT_EQ(storage[i], 0x5a) << "destination overwritten at " << i;
     }
+}
+
+TEST_F(StorageBackendTest, HybridSpanReadPreservesDestinationBounds) {
+    // A ranged read into a caller's exact-size, 4 KiB aligned destination.
+    // The block-grid window of the range is wider than the range on both
+    // sides, and the caller's buffer has no room for either side.
+    FileStorageConfig config;
+    config.storage_filepath = data_path;
+    config.use_uring = true;
+    BucketBackendConfig bucket_config;
+    bucket_config.aligned_uring_write = true;
+    BucketStorageBackend backend(config, bucket_config);
+    ASSERT_TRUE(backend.Init());
+
+    constexpr size_t kValueSize = 3 * 4096 + 123;
+    constexpr size_t kSpanOffset = 37;
+    constexpr size_t kSpanSize = 2 * 4096 + 1001;
+    const std::string key = "bounded_span_read";
+    std::string value(kValueSize, '\0');
+    for (size_t i = 0; i < value.size(); ++i) {
+        value[i] = static_cast<char>('a' + i % 26);
+    }
+    ASSERT_TRUE(backend.BatchOffload(
+        {{key, {{const_cast<char*>(value.data()), value.size()}}}}, AcceptAll));
+
+    std::vector<unsigned char> storage(16 * 1024, 0x5a);
+    constexpr size_t kAlignment = 4096;
+    const auto address = reinterpret_cast<uintptr_t>(storage.data());
+    auto* destination =
+        reinterpret_cast<char*>((address + kAlignment - 1) & ~(kAlignment - 1));
+    std::unordered_map<std::string, StorageValueSpan> spans;
+    spans.emplace(key, StorageValueSpan{kSpanOffset, kValueSize,
+                                        Slice{destination, kSpanSize}});
+    ASSERT_TRUE(backend.BatchLoadSpans(spans));
+    // The caller's destination pointer and everything around it stay as is.
+    ASSERT_EQ(spans.at(key).slice.ptr, destination);
+    EXPECT_EQ(std::memcmp(destination, value.data() + kSpanOffset, kSpanSize),
+              0);
+    const auto destination_address = reinterpret_cast<uintptr_t>(destination);
+    for (size_t i = 0; i < storage.size(); ++i) {
+        const auto current = reinterpret_cast<uintptr_t>(storage.data() + i);
+        if (current >= destination_address &&
+            current < destination_address + kSpanSize) {
+            continue;
+        }
+        ASSERT_EQ(storage[i], 0x5a) << "destination overwritten at " << i;
+    }
+
+#if defined(__SANITIZE_ADDRESS__)
+    // The same range into a destination of exactly its size: under
+    // AddressSanitizer a redzone sits right behind it.
+    void* exact = nullptr;
+    ASSERT_EQ(0, posix_memalign(&exact, kAlignment, kSpanSize));
+    std::unordered_map<std::string, StorageValueSpan> exact_spans;
+    exact_spans.emplace(key, StorageValueSpan{kSpanOffset, kValueSize,
+                                              Slice{exact, kSpanSize}});
+    ASSERT_TRUE(backend.BatchLoadSpans(exact_spans));
+    EXPECT_EQ(0, std::memcmp(exact, value.data() + kSpanOffset, kSpanSize));
+    std::free(exact);
+#endif
 }
 
 TEST_F(StorageBackendTest, ParallelHybridOffloadRoundTrip) {
