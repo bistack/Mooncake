@@ -8046,13 +8046,7 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::BatchLoad(
     for (const auto& [key, slice] : batched_slices) {
         spans.emplace(key, StorageValueSpan{0, slice.size, slice});
     }
-    auto loaded = ReadOffsetValues(spans, true);
-    if (!loaded) return loaded;
-    // An O_DIRECT read may have moved the start of a value in its buffer.
-    for (const auto& [key, span] : spans) {
-        batched_slices.at(key).ptr = span.slice.ptr;
-    }
-    return {};
+    return ReadOffsetValues(spans, true);
 }
 
 tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::BatchLoadSpans(
@@ -8066,8 +8060,7 @@ struct OffsetAllocatorStorageBackend::ReadPlan {
     uint32_t value_size;       // size of the whole value
     uint64_t value_offset;     // first value byte wanted
     AllocationPtr allocation;  // Refcounted handle keeps allocation alive
-    // Where the wanted bytes go. An O_DIRECT read moves ptr to the first of
-    // them.
+    // Where the wanted bytes go. A read leaves ptr where it is.
     Slice dest_slice;
     // Pin the data file so a concurrent RemoveAll() rebuild (which rebinds
     // the data_file_ member) cannot destroy this file while we still have
@@ -8155,141 +8148,167 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::ReadRecord(
 tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::ReadRecordsDirect(
     UringFile& file, const std::vector<ReadPlan*>& plans) {
     // O_DIRECT wants the buffer, the length and the file offset of a read on
-    // page boundaries, so whole pages are read, straight into the
-    // destination, whose pointer then moves to the first wanted byte. The
-    // destination has room for the value rounded up to pages and one page
-    // more.
+    // page boundaries, so whole pages are read into scratch memory, and the
+    // wanted value bytes are copied from there into the destination. A
+    // destination receives its value at its own address and nothing else: a
+    // caller's buffer is only known to hold what the caller asks for, so
+    // Slice::ptr is never moved and no page is read into it, however it is
+    // aligned.
     //
-    // That room takes the whole record, header and key included, when the
-    // record starts on a page boundary and its key is short, the usual
-    // case: one read per record. Otherwise the record is read as two
-    // ranges of pages: the pages its header and key are in, into scratch
-    // memory, and the pages the wanted bytes are in, into the destination.
-    // A record does not always start on a page boundary: the allocator
-    // rounds an extent to its own size classes, which are multiples of
-    // 4 KiB only from 32 KiB up. When the key then ends in the page the
-    // value starts in, that page is read twice, once into each buffer.
+    // The header and key of a record are read along with the value, as one
+    // range of pages, when the value is wanted from its first byte, the usual
+    // case: one read per record. Otherwise the record is read as two ranges
+    // of pages: the pages its header and key are in, and the pages the wanted
+    // bytes are in. A record does not always start on a page boundary: the
+    // allocator rounds an extent to its own size classes, which are multiples
+    // of 4 KiB only from 32 KiB up. When the key then ends in the page the
+    // value starts in, that page is read twice.
+    //
+    // The records go out in groups, so that the scratch memory stays small
+    // whatever a batch holds: a value is of any size, and a batch of any
+    // number of them.
     constexpr uint64_t kPage = kDirectIoAlignment;
+    constexpr size_t kGroupRecords = 128;
+    constexpr uint64_t kGroupBytes = 128 << 20;
     const auto round_up = [](uint64_t n) {
         return (n + kPage - 1) / kPage * kPage;
     };
 
     struct RecordReads {
-        // One read brings the whole record into the destination.
-        bool whole_record;
-        // The read the header and key are in, and where the record starts
-        // in its buffer.
-        size_t head_read;
-        size_t head_shift;
-        // The read the wanted value bytes are in, and where the first of
-        // them is in its buffer. An empty value has no such read.
+        // File offset, length and buffer position of the read the header and
+        // key are in.
+        uint64_t head_off = 0;
+        size_t head_len = 0;
+        size_t head_shift = 0;
+        // Whether the value is wanted from its first byte and so is in the
+        // read of the header.
+        bool whole_record = false;
+        // File offset, length and buffer position of the read the wanted
+        // value bytes are in. An empty value has none.
+        uint64_t value_off = 0;
+        size_t value_len = 0;
+        size_t value_shift = 0;
+        // Positions of the reads among those of the group. For a whole
+        // record both name the one read.
+        size_t head_read = 0;
         std::optional<size_t> value_read;
-        size_t value_shift;
     };
 
     std::vector<UringFile::ReadDesc> reads;
     std::vector<RecordReads> records;
-    reads.reserve(plans.size() * 2);
-    records.reserve(plans.size());
 
-    // First the reads into the destinations. A record that also needs a
-    // read into scratch memory gets it below, once its size is known.
-    size_t scratch_size = 0;
-    for (const ReadPlan* plan : plans) {
-        const size_t size = plan->dest_slice.size;
-        const uint64_t page_shift = plan->offset % kPage;
-        const uint64_t head_end =
-            page_shift + RecordHeader::SIZE + plan->key.size();
-        const uint64_t value_start = RecordHeader::ValueOffsetInRecord(
-            static_cast<uint32_t>(plan->key.size()));
+    for (size_t first = 0; first < plans.size();) {
+        reads.clear();
+        records.clear();
+        uint64_t scratch_size = 0;
 
-        RecordReads record{};
-        record.head_shift = page_shift;
-        if (size > 0 && plan->value_offset == 0 &&
-            round_up(page_shift + value_start + size) <=
-                round_up(size) + kPage) {
-            record.whole_record = true;
-            record.head_read = reads.size();
-            record.value_read = reads.size();
-            record.value_shift = page_shift + value_start;
-            reads.push_back(UringFile::ReadDesc{
-                plan->dest_slice.ptr, round_up(record.value_shift + size),
-                static_cast<off_t>(plan->offset - page_shift)});
-        } else {
-            scratch_size += round_up(head_end);
-            if (size > 0) {
-                const uint64_t value_pos =
-                    plan->offset + value_start + plan->value_offset;
-                record.value_shift = value_pos % kPage;
-                record.value_read = reads.size();
-                reads.push_back(UringFile::ReadDesc{
-                    plan->dest_slice.ptr, round_up(record.value_shift + size),
-                    static_cast<off_t>(value_pos - record.value_shift)});
+        // A record is never split: one larger than a group's budget is a
+        // group by itself.
+        size_t last = first;
+        for (; last < plans.size() &&
+               (last == first ||
+                (last - first < kGroupRecords && scratch_size < kGroupBytes));
+             ++last) {
+            const ReadPlan& plan = *plans[last];
+            const size_t size = plan.dest_slice.size;
+            const uint64_t page_shift = plan.offset % kPage;
+            const uint64_t value_start = RecordHeader::ValueOffsetInRecord(
+                static_cast<uint32_t>(plan.key.size()));
+
+            RecordReads& record = records.emplace_back();
+            record.head_off = plan.offset - page_shift;
+            record.head_shift = page_shift;
+            record.whole_record = size > 0 && plan.value_offset == 0;
+            if (record.whole_record) {
+                record.value_shift = page_shift + value_start;
+                scratch_size += record.head_len = record.value_len =
+                    round_up(record.value_shift + size);
+            } else {
+                scratch_size += record.head_len =
+                    round_up(page_shift + RecordHeader::SIZE + plan.key.size());
+                if (size > 0) {
+                    record.value_off =
+                        plan.offset + value_start + plan.value_offset;
+                    record.value_shift = record.value_off % kPage;
+                    record.value_off -= record.value_shift;
+                    scratch_size += record.value_len =
+                        round_up(record.value_shift + size);
+                }
             }
         }
-        records.push_back(record);
-    }
 
-    std::unique_ptr<void, decltype(&std::free)> scratch(nullptr, &std::free);
-    if (scratch_size > 0) {
-        void* raw = nullptr;
-        if (int ret = posix_memalign(&raw, kPage, scratch_size); ret != 0) {
-            LOG(ERROR) << "Failed to allocate " << scratch_size
-                       << " bytes to read record headers: " << strerror(ret);
-            return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+        std::unique_ptr<void, decltype(&std::free)> scratch(nullptr,
+                                                            &std::free);
+        if (scratch_size > 0) {
+            void* raw = nullptr;
+            if (int ret = posix_memalign(&raw, kPage, scratch_size); ret != 0) {
+                LOG(ERROR) << "Failed to allocate " << scratch_size
+                           << " bytes to read " << (last - first)
+                           << " records: " << strerror(ret);
+                return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
+            }
+            scratch.reset(raw);
         }
-        scratch.reset(raw);
 
-        char* head_buffer = static_cast<char*>(raw);
-        for (size_t i = 0; i < plans.size(); ++i) {
-            RecordReads& record = records[i];
-            if (record.whole_record) continue;
-            const size_t head_pages = round_up(
-                record.head_shift + RecordHeader::SIZE + plans[i]->key.size());
+        char* buffer = static_cast<char*>(scratch.get());
+        for (RecordReads& record : records) {
             record.head_read = reads.size();
             reads.push_back(UringFile::ReadDesc{
-                head_buffer, head_pages,
-                static_cast<off_t>(plans[i]->offset - record.head_shift)});
-            head_buffer += head_pages;
+                buffer, record.head_len, static_cast<off_t>(record.head_off)});
+            buffer += record.head_len;
+            if (record.whole_record) {
+                record.value_read = record.head_read;
+            } else if (record.value_len > 0) {
+                record.value_read = reads.size();
+                reads.push_back(
+                    UringFile::ReadDesc{buffer, record.value_len,
+                                        static_cast<off_t>(record.value_off)});
+                buffer += record.value_len;
+            }
         }
-    }
 
-    auto read = file.batch_read(reads.data(), static_cast<int>(reads.size()));
-    if (!read) {
-        LOG(ERROR) << "Failed to read " << plans.size()
-                   << " records, error: " << read.error();
-        return tl::make_unexpected(read.error());
-    }
-
-    for (size_t i = 0; i < plans.size(); ++i) {
-        ReadPlan& plan = *plans[i];
-        const RecordReads& record = records[i];
-
-        // A read that reaches the end of the file returns fewer bytes than
-        // the pages asked for; the record's own bytes must all be there.
-        const auto& head = reads[record.head_read];
-        if (!head.completed || head.bytes_read < record.head_shift +
-                                                     RecordHeader::SIZE +
-                                                     plan.key.size()) {
-            LOG(ERROR) << "Header read size mismatch for key: " << plan.key;
-            return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+        auto read =
+            file.batch_read(reads.data(), static_cast<int>(reads.size()));
+        if (!read) {
+            LOG(ERROR) << "Failed to read " << records.size()
+                       << " records, error: " << read.error();
+            return tl::make_unexpected(read.error());
         }
-        auto checked = CheckRecordHead(
-            plan, static_cast<const char*>(head.buf) + record.head_shift);
-        if (!checked) return checked;
 
-        if (!record.value_read.has_value()) continue;
-        const auto& value = reads[*record.value_read];
-        if (!value.completed ||
-            value.bytes_read < record.value_shift + plan.dest_slice.size) {
-            LOG(ERROR) << "Value read size mismatch for key: " << plan.key
-                       << ", expected at least: "
-                       << record.value_shift + plan.dest_slice.size
-                       << ", got: " << value.bytes_read;
-            return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+        for (size_t i = 0; i < records.size(); ++i) {
+            const ReadPlan& plan = *plans[first + i];
+            const RecordReads& record = records[i];
+
+            // A read that reaches the end of the file returns fewer bytes
+            // than the pages asked for; the record's own bytes must all be
+            // there.
+            const auto& head = reads[record.head_read];
+            if (!head.completed || head.bytes_read < record.head_shift +
+                                                         RecordHeader::SIZE +
+                                                         plan.key.size()) {
+                LOG(ERROR) << "Header read size mismatch for key: " << plan.key;
+                return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+            }
+            auto checked = CheckRecordHead(
+                plan, static_cast<const char*>(head.buf) + record.head_shift);
+            if (!checked) return checked;
+
+            if (!record.value_read.has_value()) continue;
+            const auto& value = reads[*record.value_read];
+            if (!value.completed ||
+                value.bytes_read < record.value_shift + plan.dest_slice.size) {
+                LOG(ERROR) << "Value read size mismatch for key: " << plan.key
+                           << ", expected at least: "
+                           << record.value_shift + plan.dest_slice.size
+                           << ", got: " << value.bytes_read;
+                return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+            }
+            std::memcpy(
+                plan.dest_slice.ptr,
+                static_cast<const char*>(value.buf) + record.value_shift,
+                plan.dest_slice.size);
         }
-        plan.dest_slice.ptr =
-            static_cast<char*>(plan.dest_slice.ptr) + record.value_shift;
+        first = last;
     }
     return {};
 }
@@ -8396,10 +8415,6 @@ tl::expected<void, ErrorCode> OffsetAllocatorStorageBackend::ReadOffsetValues(
     for (const ReadPlan* plan : one_by_one) {
         auto read = ReadRecord(*plan, head);
         if (!read) return read;
-    }
-
-    for (const auto& plan : read_plans) {
-        spans.at(plan.key).slice.ptr = plan.dest_slice.ptr;
     }
 
     // read_plans destructor releases all AllocationPtr references

@@ -1671,15 +1671,13 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
      * buffer (Slice).
      * @return tl::expected<void, ErrorCode> indicating operation status.
      *
-     * With io_uring (O_DIRECT), a buffer that starts on a 4 KiB boundary
-     * must have room for the value rounded up to 4 KiB and one page more,
-     * as the buffers of FileStorage::AllocateBatch have: whole pages are
-     * read into it and Slice::ptr is moved to the first byte of the value.
+     * The value is written to the start of its buffer and nowhere else, and
+     * Slice::ptr is left as it is, on the io_uring (O_DIRECT) path as on any
+     * other: a buffer is only taken to hold the bytes its slice asks for.
      */
     tl::expected<void, ErrorCode> BatchLoad(
         std::unordered_map<std::string, Slice>& batched_slices) override;
 
-    // Same buffer requirement as BatchLoad.
     tl::expected<void, ErrorCode> BatchLoadSpans(
         std::unordered_map<std::string, StorageValueSpan>& spans) override;
 
@@ -1891,8 +1889,8 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
 
 #ifdef USE_URING
     // Reads the records of `plans`, all in `file`, with page-aligned reads
-    // submitted together, and moves each plan's destination pointer to the
-    // first value byte.
+    // submitted together into scratch memory, then copies the wanted bytes
+    // of each into its destination, whose pointer is left as it is.
     static tl::expected<void, ErrorCode> ReadRecordsDirect(
         UringFile& file, const std::vector<ReadPlan*>& plans);
 #endif

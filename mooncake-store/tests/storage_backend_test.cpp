@@ -6000,20 +6000,21 @@ namespace {
 
 using OffsetRecordHeader = OffsetAllocatorStorageBackend::RecordHeader;
 
-// A read buffer with the room FileStorage::AllocateBatch guarantees a backend
-// for an O_DIRECT read and no more: it starts on a 4 KiB boundary and holds
-// the value rounded up to 4 KiB plus one page. A backend may read whole pages
-// into it and move Slice::ptr to where the value starts. The page after it
-// cannot be accessed, so a read that goes past the room fails.
+// A read buffer of exactly the value's size that starts on a 4 KiB boundary,
+// the alignment FileStorage::AllocateBatch gives its buffers. A backend
+// writes the value to its start and leaves its pointer alone, whatever pages
+// a read of the value takes: the rest of the last page keeps a guard byte
+// and the page after it cannot be accessed, so a write past the value shows,
+// whether it stays inside the page or not.
 class OffsetReadBuffer {
    public:
     explicit OffsetReadBuffer(size_t size)
-        : size_(size), room_((size + kPage - 1) / kPage * kPage + kPage) {
+        : size_(size), room_((size + kPage - 1) / kPage * kPage) {
         void* mem = mmap(nullptr, room_ + kPage, PROT_READ | PROT_WRITE,
                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (mem == MAP_FAILED) throw std::bad_alloc();
         data_ = static_cast<char*>(mem);
-        std::memset(data_, 0x5a, room_);
+        std::memset(data_, kGuard, room_);
         if (mprotect(data_ + room_, kPage, PROT_NONE) != 0) {
             munmap(data_, room_ + kPage);
             throw std::bad_alloc();
@@ -6029,10 +6030,18 @@ class OffsetReadBuffer {
         if (data_ != nullptr) munmap(data_, room_ + kPage);
     }
 
+    void* data() const { return data_; }
     Slice slice() const { return Slice{data_, size_}; }
+
+    // Whether nothing was written behind the value.
+    bool intact() const {
+        return std::all_of(data_ + size_, data_ + room_,
+                           [](char c) { return c == kGuard; });
+    }
 
    private:
     static constexpr size_t kPage = 4096;
+    static constexpr char kGuard = 0x5a;
     char* data_ = nullptr;
     size_t size_;
     size_t room_;
@@ -6360,11 +6369,17 @@ void OffsetReadPathBoundaries(const std::string& data_path, bool use_uring) {
         }
         auto loaded = backend.BatchLoad(load);
         ASSERT_TRUE(loaded.has_value()) << loaded.error();
-        for (const auto& record : records) {
-            EXPECT_TRUE(SliceHolds(load.at(record.key), record.value))
+        for (size_t i = 0; i < records.size(); ++i) {
+            const auto& record = records[i];
+            const Slice& slice = load.at(record.key);
+            EXPECT_TRUE(SliceHolds(slice, record.value))
                 << "key size=" << record.key.size()
                 << " value size=" << record.value.size()
                 << " offset=" << record.offset;
+            EXPECT_EQ(slice.ptr, buffers[i].data())
+                << "value size=" << record.value.size();
+            EXPECT_TRUE(buffers[i].intact())
+                << "value size=" << record.value.size();
         }
     }
 
@@ -6392,14 +6407,18 @@ void OffsetReadPathBoundaries(const std::string& data_path, bool use_uring) {
         ASSERT_TRUE(loaded.has_value()) << loaded.error() << " call=" << call;
         for (size_t i = 0; i < records.size(); ++i) {
             const auto& record = records[i];
-            EXPECT_TRUE(
-                SliceHolds(spans.at(record.key).slice,
-                           std::string_view(record.value)
-                               .substr(wanted[i].first, wanted[i].second)))
+            const Slice& slice = spans.at(record.key).slice;
+            EXPECT_TRUE(SliceHolds(
+                slice, std::string_view(record.value)
+                           .substr(wanted[i].first, wanted[i].second)))
                 << "key size=" << record.key.size()
                 << " value size=" << record.value.size()
                 << " offset=" << record.offset << " window=" << wanted[i].first
                 << "+" << wanted[i].second;
+            EXPECT_EQ(slice.ptr, buffers[i].data())
+                << "window=" << wanted[i].first << "+" << wanted[i].second;
+            EXPECT_TRUE(buffers[i].intact())
+                << "window=" << wanted[i].first << "+" << wanted[i].second;
         }
     }
 }
@@ -6444,8 +6463,9 @@ TEST_F(StorageBackendTest, OffsetAllocatorReadPath_RejectsOtherKey_Uring) {
     OffsetReadPathRejectsOtherKey(data_path, /*use_uring=*/true);
 }
 
-// A buffer that does not start on a page boundary promises no spare room:
-// exactly the value is written to it, and its pointer stays where it was.
+// A buffer that does not start on a page boundary is served like one that
+// does: exactly the value is written to it, and its pointer stays where it
+// was.
 TEST_F(StorageBackendTest, OffsetAllocatorReadPath_UnalignedBuffer_Uring) {
     OffsetAllocatorStorageBackend backend(
         MakeOffsetReadPathConfig(data_path, /*use_uring=*/true));
