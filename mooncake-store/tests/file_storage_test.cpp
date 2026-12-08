@@ -277,7 +277,10 @@ class FileStorageTest : public ::testing::Test {
         return bytes;
     }
 
-    // Fails every write while `fail` is set, like a full disk.
+    // Fails every write while `fail` is set, like a full disk. Only
+    // BatchOffload is overridden, so the backend is built without the write
+    // scheduler: with one, FileStorage goes through PrepareOffload and
+    // SubmitOffloadsAndWait instead, and this failure would never be seen.
     class FailingWriteBackend : public BucketStorageBackend {
        public:
         using BucketStorageBackend::BucketStorageBackend;
@@ -346,6 +349,7 @@ class FileStorageTest : public ::testing::Test {
         FileStorage storage(config, client, endpoint);
         BucketBackendConfig bucket_config;
         bucket_config.bucket_keys_limit = 1;
+        bucket_config.write_io_workers = 0;
         auto backend =
             std::make_shared<FailingWriteBackend>(config, bucket_config);
         storage.storage_backend_ = backend;
