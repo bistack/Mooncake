@@ -524,6 +524,9 @@ Client::Client(const std::string& local_hostname,
 }
 
 Client::~Client() {
+    if (external_pool_backend_) {
+        StopExternalPoolWorker();
+    }
     control_plane_scheduler_.Stop();
     storage_heartbeat_timer_.reset();
     task_poll_timer_.reset();
@@ -1448,6 +1451,15 @@ Client::CreateWithError(const std::string& local_hostname,
         return tl::make_unexpected(CreateFailure{shared_kv.error()});
     }
 
+    if (client->ExternalPoolRequested()) {
+        auto external_pool = client->InitExternalPool();
+        if (!external_pool) {
+            LOG(ERROR) << "Failed to initialize external NVMe pool: "
+                       << external_pool.error();
+            return tl::make_unexpected(CreateFailure{external_pool.error()});
+        }
+    }
+
     // this only performs RPC calls
     if (protocol == "rpc_only") {
         LOG(INFO) << "Use rpc only. Skip initializing transfer engine.";
@@ -1486,6 +1498,9 @@ Client::CreateWithError(const std::string& local_hostname,
 
 tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
                                           std::vector<Slice>& slices) {
+    if (external_pool_backend_) {
+        return GetSingleExternalPool(object_key, slices);
+    }
     auto query_result = Query(object_key);
     if (!query_result) {
         return tl::unexpected(query_result.error());
@@ -1496,6 +1511,9 @@ tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
 std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
     const std::vector<std::string>& object_keys,
     std::unordered_map<std::string, std::vector<Slice>>& slices) {
+    if (external_pool_backend_) {
+        return BatchGetWithExternalPool(object_keys, slices);
+    }
     auto batched_query_results = BatchQuery(object_keys);
 
     // If any queries failed, return error results immediately for failed
@@ -1760,6 +1778,9 @@ tl::expected<std::vector<std::string>, ErrorCode> Client::BatchReplicaClear(
 tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
                                           const QueryResult& query_result,
                                           std::vector<Slice>& slices) {
+    if (external_pool_backend_) {
+        return GetWithExternalPool(object_key, query_result, slices);
+    }
     if (query_result.IsLeaseExpired()) {
         return tl::unexpected(ErrorCode::LEASE_EXPIRED);
     }
@@ -1916,6 +1937,10 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
     const std::vector<QueryResult>& query_results,
     std::unordered_map<std::string, std::vector<Slice>>& slices,
     bool group_by_target) {
+    if (external_pool_backend_ && !external_pool_dram_only_bypass) {
+        return BatchGetPreQueriedExternalPool(object_keys, query_results, slices,
+                                              group_by_target);
+    }
     if (!transfer_submitter_) {
         LOG(ERROR) << "TransferSubmitter not initialized";
         std::vector<tl::expected<void, ErrorCode>> results;
@@ -4742,6 +4767,9 @@ tl::expected<void, ErrorCode> Client::unregisterLocalMemory(
 }
 
 tl::expected<bool, ErrorCode> Client::IsExist(const std::string& key) {
+    if (external_pool_backend_) {
+        return IsExistExternalPool(key);
+    }
     auto result = master_client_.ExistKey(key);
     return result;
 }
@@ -4753,6 +4781,9 @@ tl::expected<bool, ErrorCode> Client::ProbeKey(const std::string& key) {
 
 std::vector<tl::expected<bool, ErrorCode>> Client::BatchIsExist(
     const std::vector<std::string>& keys) {
+    if (external_pool_backend_) {
+        return BatchIsExistExternalPool(keys);
+    }
     auto response = master_client_.BatchExistKey(keys);
 
     // Check if we got the expected number of responses
@@ -6666,6 +6697,19 @@ TimerScheduler::Duration Client::RunStorageHeartbeatTick() {
         state.ping_fail_count = 0;
         last_ping_success_.store(true);
         auto& ping_response = ping_result.value();
+        // External NVMe pool writeback tasks ride on the Ping heartbeat
+        // response; hand them to the writeback worker.
+        if (ping_response.external_pool_writeback_tasks &&
+            !ping_response.external_pool_writeback_tasks->empty()) {
+            {
+                std::lock_guard<std::mutex> lock(external_pool_worker_mutex_);
+                for (auto& task :
+                     *ping_response.external_pool_writeback_tasks) {
+                    external_pool_pending_tasks_.push_back(std::move(task));
+                }
+            }
+            external_pool_worker_cv_.notify_all();
+        }
         if (ping_response.client_status == ClientStatus::NEED_REMOUNT &&
             !state.remount_segment_future.valid()) {
             // Ensure at most one remount segment thread is running

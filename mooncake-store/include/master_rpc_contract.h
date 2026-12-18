@@ -233,6 +233,12 @@ class MasterRpcContract {
         const UUID& client_id, const std::vector<OffloadTaskItem>& tasks,
         const std::vector<StorageObjectMetadata>& metadatas);
 
+    // External NVMe pool writeback: the client reports task writeback
+    // results (tasks themselves ride on the Ping heartbeat response).
+    tl::expected<void, ErrorCode> NotifyExternalPoolWriteback(
+        const UUID& client_id,
+        const std::vector<ExternalWritebackResult>& results);
+
     tl::expected<std::vector<PromotionTaskItem>, ErrorCode>
     PromotionObjectHeartbeat(const UUID& client_id);
 
@@ -471,6 +477,7 @@ MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(OffloadObjectHeartbeat);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(PollRemoveAll);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(ReportSsdCapacity);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(NotifyOffloadSuccess);
+MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(NotifyExternalPoolWriteback);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(PromotionObjectHeartbeat);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(RegisterPrefetchTask);
 MOONCAKE_DEFINE_MASTER_RPC_WIRE_NAME(PromotionAllocStart);

@@ -387,6 +387,19 @@ class MasterServiceTestPeer {
         (void)service_.UnregisterLocalSsdClient(client_id);
     }
 
+    // External NVMe pool writeback: drives the periodic reaper at an explicit
+    // time and observes dispatcher/per-object phase state.
+    void ReapExpiredExternalPoolTasksForTesting(
+        std::chrono::system_clock::time_point now) {
+        service_.ReapExpiredExternalPoolTasks(now);
+    }
+    size_t ExternalPoolPendingTasksForTesting(const UUID& client_id) const {
+        return service_.external_pool_dispatcher_.PendingFor(client_id);
+    }
+    size_t ExternalPoolInFlightTasksForTesting(const UUID& client_id) const {
+        return service_.external_pool_dispatcher_.InFlightFor(client_id);
+    }
+
     // One namespace per tenant id written to, owning that tenant's object
     // route and its group index.
     static auto& Namespaces(MasterService& service) {

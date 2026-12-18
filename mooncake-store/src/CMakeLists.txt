@@ -44,6 +44,8 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     weight_store_manager.cpp
     weight_residency_planner.cpp
     shared_nvme_kv_id_allocator.cpp
+    external_pool_dispatcher.cpp
+    external_pool_service.cpp
     master_metric_manager.cpp
     segment/region_driver.cpp
     placement/index.cpp
@@ -121,6 +123,9 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
     client_master_address.cpp
     gather_read.cpp
     shared_nvme_kv_backend.cpp
+    external_pool_backend.cpp
+    external_pool_worker.cpp
+    external_pool_read.cpp
     client_metric.cpp
     storage/distributed/kvcs/kvcs_object_storage_adapter.cpp
     nvme_kv/backend.cpp

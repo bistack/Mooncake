@@ -8,6 +8,7 @@
 #include <glog/logging.h>
 
 #include "config/metrics_bootstrap_config.h"
+#include "config/external_pool_config.h"
 #include "config/offload_config.h"
 #include "config_helper.h"
 #include "ha/oplog/oplog_batch_config.h"
@@ -355,6 +356,10 @@ class MasterServiceSupervisorConfig {
     uint64_t offload_on_evict_stall_ms = 30000;
     uint64_t offload_on_evict_backoff_ms = 200;
     bool offload_ordered_buckets = false;
+    // External NVMe pool writeback on eviction. Defaults come from
+    // MOONCAKE_EXTERNAL_POOL_* environment variables; tests may override.
+    ExternalPoolConfig external_pool_config =
+        ExternalPoolConfig::FromEnvironment();
     bool promotion_on_hit = false;
     uint32_t promotion_admission_threshold = 2;
     uint32_t promotion_queue_limit = 50000;
@@ -652,6 +657,10 @@ class WrappedMasterServiceConfig {
     uint64_t offload_on_evict_stall_ms = 30000;
     uint64_t offload_on_evict_backoff_ms = 200;
     bool offload_ordered_buckets = false;
+    // External NVMe pool writeback on eviction. Defaults come from
+    // MOONCAKE_EXTERNAL_POOL_* environment variables; tests may override.
+    ExternalPoolConfig external_pool_config =
+        ExternalPoolConfig::FromEnvironment();
     bool promotion_on_hit = false;
     uint32_t promotion_admission_threshold = 2;
     uint32_t promotion_queue_limit = 50000;
@@ -1423,6 +1432,8 @@ class MasterServiceConfig {
         DEFAULT_NOF_HEARTBEAT_FAILURES_THRESHOLD;
     bool enable_ha = false;
     OffloadConfig offload_config;
+    ExternalPoolConfig external_pool_config =
+        ExternalPoolConfig::FromEnvironment();
     bool promotion_on_hit = false;
     uint32_t promotion_admission_threshold = 2;
     uint32_t promotion_queue_limit = 50000;
@@ -1531,6 +1542,7 @@ class MasterServiceConfig {
         offload_config.offload_on_evict_backoff_ms =
             config.offload_on_evict_backoff_ms;
         offload_config.offload_ordered_buckets = config.offload_ordered_buckets;
+        external_pool_config = config.external_pool_config;
         promotion_on_hit = config.promotion_on_hit;
         promotion_admission_threshold = config.promotion_admission_threshold;
         promotion_queue_limit = config.promotion_queue_limit;

@@ -55,7 +55,10 @@ tl::expected<Effect, ErrorCode> OffloadingReclaimer::Apply(
         }
         std::vector<UUID> mirror_clients;
         OffloadQueue::Pushed pushed =
-            queue_.Push(ns.id(), hold.key(), *source, &mirror_clients);
+            queue_.ExternalPoolEnabled()
+                ? queue_.PushWithState(ns.id(), hold.key(), *source, state,
+                                       &mirror_clients)
+                : queue_.Push(ns.id(), hold.key(), *source, &mirror_clients);
         if (!pushed.queued()) {
             (pushed.result == OffloadQueue::Pushed::Result::kOwnerFull
                  ? owner_full

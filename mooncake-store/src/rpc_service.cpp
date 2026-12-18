@@ -2138,6 +2138,18 @@ tl::expected<void, ErrorCode> WrappedMasterService::NotifyOffloadSuccess(
     return result;
 }
 
+tl::expected<void, ErrorCode> WrappedMasterService::NotifyExternalPoolWriteback(
+    const UUID& client_id,
+    const std::vector<ExternalWritebackResult>& results) {
+    ScopedVLogTimer timer(1, "NotifyExternalPoolWriteback");
+    timer.LogRequest("action=notify_external_pool_writeback, client_id=",
+                     client_id, ", results_count=", results.size());
+    auto result =
+        master_service_.NotifyExternalPoolWriteback(client_id, results);
+    timer.LogResponseExpected(result);
+    return result;
+}
+
 tl::expected<std::vector<PromotionTaskItem>, ErrorCode>
 WrappedMasterService::PromotionObjectHeartbeat(const UUID& client_id) {
     ScopedVLogTimer timer(1, "PromotionObjectHeartbeat");
@@ -2527,6 +2539,7 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
     MOONCAKE_REGISTER_POOLED_RPC(OffloadObjectHeartbeat);
     MOONCAKE_REGISTER_POOLED_RPC(ReportSsdCapacity);
     MOONCAKE_REGISTER_POOLED_RPC(NotifyOffloadSuccess);
+    MOONCAKE_REGISTER_POOLED_RPC(NotifyExternalPoolWriteback);
     MOONCAKE_REGISTER_POOLED_RPC(PromotionObjectHeartbeat);
     MOONCAKE_REGISTER_POOLED_RPC(PromotionAllocStart);
     MOONCAKE_REGISTER_POOLED_RPC(NotifyPromotionSuccess);

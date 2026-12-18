@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "real_client.h"
+#include "external_pool_read_merge.h"
 #include "http_body_limit.h"
 #include "embedded_master.h"
 #include "environ.h"
@@ -5593,6 +5594,16 @@ int64_t RealClient::get_into(const std::string &key, void *buffer,
                              size_t size) {
     auto result = execute_timed_operation<tl::expected<int64_t, ErrorCode>>(
         [&]() {
+            if (client_ && client_->HasExternalPoolBackend()) {
+                auto results = batch_get_into_internal(
+                    std::vector<std::string>{key}, std::vector<void *>{buffer},
+                    std::vector<size_t>{size});
+                if (results.empty()) {
+                    return tl::expected<int64_t, ErrorCode>(
+                        tl::unexpected(ErrorCode::INTERNAL_ERROR));
+                }
+                return results[0];
+            }
             return get_into_range_internal(key, buffer, 0, 0, size, true, true);
         },
         [](const auto &ret) { return ret.has_value(); },
@@ -7201,6 +7212,129 @@ RealClient::batch_get_into_internal(const std::vector<std::string> &keys,
     }
     if (keys.empty()) {
         return {};
+    }
+
+    // External pool: Master metadata and external exists_batch are merged in
+    // parallel, then the DRAM and external data reads run in parallel (DRAM
+    // preferred; a both-hit key whose DRAM read fails reuses the external hit).
+    if (client_->HasExternalPoolBackend()) {
+        auto merged = client_->BatchQueryMerged(keys);
+        std::vector<tl::expected<QueryResult, ErrorCode>> query_results;
+        query_results.reserve(keys.size());
+        std::vector<size_t> external_indices;
+        std::vector<std::string> external_keys;
+        std::unordered_map<std::string, std::vector<Slice>> external_slices;
+        std::vector<uint64_t> external_sizes;
+        for (size_t i = 0; i < keys.size(); ++i) {
+            const auto &entry = merged.keys[i];
+            if (entry.decision.source == ExternalPoolReadSource::kExternal) {
+                query_results.emplace_back(
+                    tl::unexpected(ErrorCode::OBJECT_NOT_FOUND));
+                std::vector<Slice> key_slices;
+                if (buffers[i] != nullptr && sizes[i] > 0) {
+                    key_slices.emplace_back(Slice{buffers[i], sizes[i]});
+                }
+                external_indices.push_back(i);
+                external_keys.push_back(keys[i]);
+                external_slices[keys[i]] = std::move(key_slices);
+                external_sizes.push_back(sizes[i]);
+            } else if (entry.decision.source == ExternalPoolReadSource::kDram &&
+                       entry.master_query_result.has_value()) {
+                query_results.emplace_back(*entry.master_query_result);
+            } else {
+                query_results.emplace_back(
+                    tl::unexpected(entry.decision.error));
+            }
+        }
+
+        ExternalPoolMetaQueryTiming timing;
+        std::vector<tl::expected<void, ErrorCode>> external_results;
+        std::thread external_worker;
+        timing.external_issued = std::chrono::steady_clock::now();
+        if (!external_keys.empty()) {
+            external_worker = std::thread(
+                [this, &external_keys, &external_slices, &external_results,
+                 &timing] {
+                    external_results = client_->BatchGetExternalData(
+                        external_keys, external_slices);
+                    timing.external_done = std::chrono::steady_clock::now();
+                });
+        }
+        timing.master_issued = std::chrono::steady_clock::now();
+        ExternalPoolDramOnlyScope dram_scope;
+        auto results = batch_get_into_internal(
+            keys, buffers, sizes, query_results, LocalDiskOffloadReader{});
+        timing.master_done = std::chrono::steady_clock::now();
+        if (external_worker.joinable()) {
+            external_worker.join();
+        } else {
+            timing.external_done = timing.external_issued;
+        }
+        timing.Finalize();
+        for (size_t j = 0; j < external_keys.size(); ++j) {
+            const size_t index = external_indices[j];
+            if (external_results[j]) {
+                results[index] = static_cast<int64_t>(external_sizes[j]);
+            } else {
+                results[index] = tl::unexpected(external_results[j].error());
+            }
+        }
+        // Both-hit keys whose DRAM data read failed reuse the already-merged
+        // external hit with one fallback get_batch (no metadata query).
+        std::vector<size_t> fallback_indices;
+        std::vector<std::string> fallback_keys;
+        std::unordered_map<std::string, std::vector<Slice>> fallback_slices;
+        std::vector<uint64_t> fallback_sizes;
+        for (size_t i = 0; i < keys.size(); ++i) {
+            const auto &entry = merged.keys[i];
+            if (entry.decision.source != ExternalPoolReadSource::kDram) {
+                continue;
+            }
+            if (results[i] || !entry.external.IsHit()) {
+                continue;
+            }
+            const ErrorCode error = results[i].error();
+            if (error != ErrorCode::OBJECT_NOT_FOUND &&
+                error != ErrorCode::INVALID_REPLICA &&
+                error != ErrorCode::TRANSFER_FAIL) {
+                continue;
+            }
+            std::vector<Slice> key_slices;
+            if (buffers[i] != nullptr && sizes[i] > 0) {
+                key_slices.emplace_back(Slice{buffers[i], sizes[i]});
+            }
+            fallback_indices.push_back(i);
+            fallback_keys.push_back(keys[i]);
+            fallback_slices[keys[i]] = std::move(key_slices);
+            fallback_sizes.push_back(sizes[i]);
+        }
+        if (!fallback_keys.empty()) {
+            auto fallback = client_->BatchGetExternalData(fallback_keys,
+                                                          fallback_slices);
+            for (size_t j = 0; j < fallback_keys.size(); ++j) {
+                if (fallback[j]) {
+                    results[fallback_indices[j]] =
+                        static_cast<int64_t>(fallback_sizes[j]);
+                } else if (fallback[j].error() !=
+                           ErrorCode::OBJECT_NOT_FOUND) {
+                    results[fallback_indices[j]] =
+                        tl::unexpected(fallback[j].error());
+                }
+            }
+        }
+        if (!external_keys.empty() && timing.overlapped) {
+            client_->ObserveExternalPoolDataPhase(timing);
+        }
+        LOG(INFO) << "external_pool_read_merge op=batch_get_into keys="
+                  << keys.size() << " dram_keys="
+                  << (keys.size() - external_keys.size())
+                  << " external_keys=" << external_keys.size()
+                  << " external_get_batch_rpcs="
+                  << (external_keys.empty() ? 0 : 1)
+                  << " fallback_external_keys=" << fallback_keys.size()
+                  << " data_phase_ms=" << timing.meta_phase_us / 1000.0
+                  << " data_overlapped=" << (timing.overlapped ? 1 : 0);
+        return results;
     }
 
     const auto query_results = client_->BatchQuery(keys);
@@ -9344,8 +9478,48 @@ RealClient::batch_get_into_multi_buffers_internal(
     if (num_keys == 0) {
         return results;
     }
-    // Query metadata for all keys
-    const auto query_results = client_->BatchQuery(keys);
+    // Query metadata for all keys. With an external pool the Master query and
+    // one external exists_batch run in parallel and are merged per key (DRAM
+    // hit preferred); keys resolved to the external pool are read separately.
+    const bool external_pool = client_->HasExternalPoolBackend();
+    ExternalPoolMergedBatchMeta merged;
+    std::vector<size_t> external_indices;
+    std::vector<std::string> external_keys;
+    std::unordered_map<std::string, std::vector<Slice>> external_slices;
+    std::vector<uint64_t> external_sizes;
+    std::optional<ExternalPoolDramOnlyScope> dram_scope;
+    std::vector<tl::expected<QueryResult, ErrorCode>> query_results;
+    if (external_pool) {
+        merged = client_->BatchQueryMerged(keys);
+        query_results.reserve(num_keys);
+        for (size_t i = 0; i < num_keys; ++i) {
+            const auto &entry = merged.keys[i];
+            if (entry.decision.source == ExternalPoolReadSource::kExternal) {
+                query_results.emplace_back(
+                    tl::unexpected(ErrorCode::OBJECT_NOT_FOUND));
+                std::vector<Slice> key_slices;
+                uint64_t total = 0;
+                for (size_t j = 0; j < all_buffers[i].size(); ++j) {
+                    key_slices.emplace_back(
+                        Slice{all_buffers[i][j], all_sizes[i][j]});
+                    total += all_sizes[i][j];
+                }
+                external_indices.push_back(i);
+                external_keys.push_back(keys[i]);
+                external_slices[keys[i]] = std::move(key_slices);
+                external_sizes.push_back(total);
+            } else if (entry.decision.source ==
+                           ExternalPoolReadSource::kDram &&
+                       entry.master_query_result.has_value()) {
+                query_results.emplace_back(*entry.master_query_result);
+            } else {
+                query_results.emplace_back(
+                    tl::unexpected(entry.decision.error));
+            }
+        }
+    } else {
+        query_results = client_->BatchQuery(keys);
+    }
     // Process each key individually and prepare for batch transfer
     struct ValidKeyInfo {
         std::string key;
@@ -9482,8 +9656,29 @@ RealClient::batch_get_into_multi_buffers_internal(
         // Set success result (actual bytes transferred)
         results.emplace_back(static_cast<int64_t>(total_size));
     }
+    // External-pool data phase: one external get_batch runs on a worker thread
+    // concurrently with the DRAM transfers below.
+    ExternalPoolMetaQueryTiming data_timing;
+    std::vector<tl::expected<void, ErrorCode>> external_results;
+    std::thread external_get_worker;
+    if (external_pool) {
+        dram_scope.emplace();
+    }
+    if (!external_keys.empty()) {
+        data_timing.external_issued = std::chrono::steady_clock::now();
+        external_get_worker = std::thread(
+            [this, &external_keys, &external_slices, &external_results,
+             &data_timing] {
+                external_results = client_->BatchGetExternalData(
+                    external_keys, external_slices);
+                data_timing.external_done = std::chrono::steady_clock::now();
+            });
+        data_timing.master_issued = std::chrono::steady_clock::now();
+    }
+
     // Early return if no valid operations
-    if (valid_operations.empty() && valid_local_disk_ops.empty()) {
+    if (valid_operations.empty() && valid_local_disk_ops.empty() &&
+        external_keys.empty()) {
         return results;
     }
 
@@ -9769,6 +9964,78 @@ RealClient::batch_get_into_multi_buffers_internal(
             FanOutDuplicates(dup_jobs, results);
             // temp_handles: BufferHandle RAII releases allocator memory
         }
+    }
+
+    if (!external_keys.empty()) {
+        data_timing.master_done = std::chrono::steady_clock::now();
+        external_get_worker.join();
+        data_timing.Finalize();
+        for (size_t j = 0; j < external_keys.size(); ++j) {
+            const size_t index = external_indices[j];
+            if (external_results[j]) {
+                results[index] = static_cast<int64_t>(external_sizes[j]);
+            } else {
+                results[index] = tl::unexpected(external_results[j].error());
+            }
+        }
+        // Both-hit keys whose DRAM data read failed reuse the already-merged
+        // external hit with one fallback get_batch (no metadata query).
+        std::vector<size_t> fallback_indices;
+        std::vector<std::string> fallback_keys;
+        std::unordered_map<std::string, std::vector<Slice>> fallback_slices;
+        std::vector<uint64_t> fallback_sizes;
+        for (size_t i = 0; i < num_keys; ++i) {
+            const auto &entry = merged.keys[i];
+            if (entry.decision.source != ExternalPoolReadSource::kDram) {
+                continue;
+            }
+            if (results[i] || !entry.external.IsHit()) {
+                continue;
+            }
+            const ErrorCode error = results[i].error();
+            if (error != ErrorCode::OBJECT_NOT_FOUND &&
+                error != ErrorCode::INVALID_REPLICA &&
+                error != ErrorCode::TRANSFER_FAIL) {
+                continue;
+            }
+            std::vector<Slice> key_slices;
+            uint64_t total = 0;
+            for (size_t j = 0; j < all_buffers[i].size(); ++j) {
+                key_slices.emplace_back(
+                    Slice{all_buffers[i][j], all_sizes[i][j]});
+                total += all_sizes[i][j];
+            }
+            fallback_indices.push_back(i);
+            fallback_keys.push_back(keys[i]);
+            fallback_slices[keys[i]] = std::move(key_slices);
+            fallback_sizes.push_back(total);
+        }
+        if (!fallback_keys.empty()) {
+            auto fallback = client_->BatchGetExternalData(fallback_keys,
+                                                          fallback_slices);
+            for (size_t j = 0; j < fallback_keys.size(); ++j) {
+                if (fallback[j]) {
+                    results[fallback_indices[j]] =
+                        static_cast<int64_t>(fallback_sizes[j]);
+                } else if (fallback[j].error() !=
+                           ErrorCode::OBJECT_NOT_FOUND) {
+                    results[fallback_indices[j]] =
+                        tl::unexpected(fallback[j].error());
+                }
+            }
+        }
+        if (data_timing.overlapped) {
+            client_->ObserveExternalPoolDataPhase(data_timing);
+        }
+        LOG(INFO) << "external_pool_read_merge op=batch_get_into_multi keys="
+                  << num_keys << " dram_keys="
+                  << (num_keys - external_keys.size())
+                  << " external_keys=" << external_keys.size()
+                  << " external_get_batch_rpcs="
+                  << (external_keys.empty() ? 0 : 1)
+                  << " fallback_external_keys=" << fallback_keys.size()
+                  << " data_phase_ms=" << data_timing.meta_phase_us / 1000.0
+                  << " data_overlapped=" << (data_timing.overlapped ? 1 : 0);
     }
 
     return results;

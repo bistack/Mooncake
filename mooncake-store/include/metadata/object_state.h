@@ -11,6 +11,23 @@
 namespace mooncake {
 namespace route {
 
+// External NVMe pool writeback lifecycle for this object's current DRAM
+// replica. Each attempt is tracked by ExternalPoolTaskDispatcher; this field
+// lets eviction tell an untouched object from one whose first attempt failed
+// and from one already using its single retry.
+enum class ExternalWritebackState : uint8_t {
+    // No external writeback attempted for the object yet.
+    kNone = 0,
+    // First writeback task queued or dispatched; awaiting its result.
+    kFirstActive = 1,
+    // First attempt failed or went unreported: DRAM kept, and the next
+    // eviction may attempt the one retry.
+    kRetryDue = 2,
+    // The single retry is queued or dispatched; its outcome (or timeout)
+    // releases the DRAM source replica.
+    kRetryActive = 3,
+};
+
 // The per-object runtime state kept next to the object's metadata: the task
 // in flight for the key, at most one of each kind, and the promotion retry
 // candidate. It lives and dies with the object, under the same lock as its
@@ -37,6 +54,17 @@ struct ObjectState {
     // it over until then, and a round that may drop (force_evict under
     // pressure) ignores it. Fits in the padding after the fields above.
     uint32_t offload_retry_after{0};
+    // External NVMe pool writeback phase; fits in the padding after
+    // offload_retry_after.
+    ExternalWritebackState external_writeback_state_{
+        ExternalWritebackState::kNone};
+
+    ExternalWritebackState external_writeback_state() const noexcept {
+        return external_writeback_state_;
+    }
+    void SetExternalWritebackState(ExternalWritebackState state) noexcept {
+        external_writeback_state_ = state;
+    }
 
     bool HasWorkInFlight() const noexcept {
         return is_processing || replication_task() || offloading_task() ||

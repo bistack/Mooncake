@@ -48,6 +48,8 @@
 #include "segment/pool_write_access.h"
 #include "local_ssd/manager.h"
 #include "local_ssd/mount_lock.h"
+#include "config/external_pool_config.h"
+#include "external_pool_dispatcher.h"
 #include "local_ssd/task_dispatcher.h"
 #include "tenant/quota_policy.h"
 #include "types.h"
@@ -846,6 +848,32 @@ class MasterService {
     auto NotifyOffloadSuccess(
         const UUID& client_id, const std::vector<OffloadTaskItem>& tasks,
         const std::vector<StorageObjectMetadata>& metadatas)
+        -> tl::expected<void, ErrorCode>;
+
+    /**
+     * @brief External NVMe pool writeback heartbeat.
+     *
+     * Returns queued writeback tasks (key + DRAM segment location) for this
+     * client and marks them in flight (token-tracked with a deadline). With
+     * enable_offloading=false, both pending and in-flight tasks are aborted:
+     * a first attempt keeps DRAM and schedules the single retry, a retry
+     * releases the source replica; the client gets an empty list.
+     */
+    auto ExternalPoolHeartbeat(const UUID& client_id, bool enable_offloading)
+        -> tl::expected<std::vector<ExternalWritebackTask>, ErrorCode>;
+
+    /**
+     * @brief Reports external pool writeback results for tasks previously
+     * returned by ExternalPoolHeartbeat. On success the pinned DRAM replica
+     * is released and, when it was the object's last replica, the object
+     * metadata is erased (the NVMe pool owns the object from then on). On a
+     * first-attempt failure the DRAM replica stays and the object is marked
+     * for the single retry on the next eviction. On the retry, both success
+     * and failure release the source DRAM replica.
+     */
+    auto NotifyExternalPoolWriteback(
+        const UUID& client_id,
+        const std::vector<ExternalWritebackResult>& results)
         -> tl::expected<void, ErrorCode>;
 
     /**
@@ -1790,6 +1818,35 @@ class MasterService {
         std::vector<UUID>* mirror_clients = nullptr,
         const OffloadEnqueueOptions* tracked = nullptr,
         bool managed_weight = false);
+    // External NVMe pool: queues one memory replica of object_id for
+    // writeback by its owning store client. The task carries the segment
+    // name, offset and length so the client can read its local DRAM. `state`
+    // records the first/retry phase. Returns the task token; appends the
+    // owner client to mirror_clients.
+    tl::expected<uint64_t, ErrorCode> PushExternalPoolWriteback(
+        const ObjectIdentity& object_id, Replica& replica,
+        route::ObjectState& state, std::vector<UUID>* mirror_clients);
+    // Aborts the object's external writeback task when it still carries
+    // `token`: a first attempt keeps DRAM and marks the single retry due, a
+    // retry releases the source replica. Caller holds master_state_mutex_.
+    void AbortExternalPoolTask(const ObjectIdentity& object_id, uint64_t token);
+    // Aborts every pending and in-flight external writeback task of a client
+    // (offloading disabled or client offboarding). Caller holds
+    // master_state_mutex_.
+    void AbortExternalPoolClientTasksLocked(const UUID& client_id);
+    // Removes the external writeback source replica of an object under its
+    // key lock, releasing the pin and the task, cancelling dispatcher state
+    // for the key and erasing metadata when it was the last replica. Returns
+    // the number of replicas erased.
+    size_t ReleaseExternalPoolSourceLocked(MetadataAccessorRW& accessor,
+                                           const ObjectIdentity& object_id,
+                                           ReplicaID source_id);
+    // Reaps external writeback tasks whose deadline passed: first attempts
+    // keep DRAM and mark the single retry due; retries release the source
+    // replica (fallback when the client never reports). Returns how many
+    // tasks were handled.
+    size_t ReapExpiredExternalPoolTasks(
+        std::chrono::system_clock::time_point now);
     // Async offload-on-evict: how a copy outside eviction (a managed weight
     // member's move) is tracked: its source is kept for it if its object
     // goes, but it takes no eviction room.
@@ -2336,6 +2393,8 @@ class MasterService {
     LocalSsdMountLock local_ssd_mount_lock_;
     LocalSsdManager local_ssd_manager_;
     LocalSsdTaskDispatcher local_ssd_task_dispatcher_;
+    const ExternalPoolConfig external_pool_config_;
+    ExternalPoolTaskDispatcher external_pool_dispatcher_;
     BufferAllocatorType memory_allocator_type_;
     const AllocationStrategyType allocation_strategy_type_;
     // Non-empty when the master's immutable runtime mode (OpLog, disk replica,

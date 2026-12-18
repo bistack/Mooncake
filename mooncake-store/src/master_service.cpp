@@ -381,8 +381,31 @@ struct MasterService::MemoryEviction {
         OffloadQueue(MasterService& service, const MemoryEviction& eviction)
             : service_(service), eviction_(eviction) {}
 
+        bool ExternalPoolEnabled() const override {
+            return eviction_.external_pool_enabled;
+        }
+
         // Async, each copy is tracked in flight and refused (kOwnerFull) by
         // an owner without room.
+        Pushed PushWithState(const TenantId& tenant_id, const std::string& key,
+                             Replica& source, route::ObjectState& state,
+                             std::vector<UUID>* mirror_clients) override {
+            if (eviction_.external_pool_enabled) {
+                Pushed pushed;
+                const auto queued = service_.PushExternalPoolWriteback(
+                    ObjectIdentity{tenant_id, key}, source, state,
+                    mirror_clients);
+                if (queued) {
+                    pushed.result = Pushed::Result::kQueued;
+                    pushed.token = *queued;
+                } else if (queued.error() == ErrorCode::KEYS_ULTRA_LIMIT) {
+                    pushed.result = Pushed::Result::kOwnerFull;
+                }
+                return pushed;
+            }
+            return Push(tenant_id, key, source, mirror_clients);
+        }
+
         Pushed Push(const TenantId& tenant_id, const std::string& key,
                     Replica& source,
                     std::vector<UUID>* mirror_clients) override {
@@ -441,6 +464,9 @@ struct MasterService::MemoryEviction {
         bool through_oplog = false;
         bool allow_evict_soft_pinned = false;
         bool offload_on_evict = false;
+        // External NVMe pool writeback: the OffloadQueue pushes DRAM-location
+        // tasks to ExternalPoolTaskDispatcher instead of LOCAL_DISK mirrors.
+        bool external_pool = false;
         eviction::OffloadingReclaimer::Options offload;
         AsyncOffload async;
     };
@@ -448,6 +474,7 @@ struct MasterService::MemoryEviction {
     MemoryEviction(MasterService& service, const Settings& settings)
         : service(service),
           async(settings.async),
+          external_pool_enabled(settings.external_pool),
           policy(service, settings.allow_evict_soft_pinned),
           dfs_policy(service, settings.allow_evict_soft_pinned,
                      ReplicaKind::kKvcsDfs),
@@ -678,6 +705,7 @@ struct MasterService::MemoryEviction {
 
     MasterService& service;
     const AsyncOffload async;
+    const bool external_pool_enabled;
     Policy policy;
     Policy dfs_policy;
     ImmediateReclaimer immediate;
@@ -777,6 +805,8 @@ MasterService::MasterService(const MasterServiceConfig& config)
       segment_pool_(CreateMasterRegionDrivers(config)),
       local_ssd_task_dispatcher_(config.offload_config.enable_offload &&
                                  config.offload_config.offload_ordered_buckets),
+      external_pool_config_(config.external_pool_config),
+      external_pool_dispatcher_(config.external_pool_config.max_pending_tasks),
       memory_allocator_type_(config.memory_allocator),
       allocation_strategy_type_(config.enable_cxl
                                     ? AllocationStrategyType::CXL
@@ -902,6 +932,17 @@ MasterService::MasterService(const MasterServiceConfig& config)
 
     // Offload-on-evict: defer LOCAL_DISK offload to eviction time
     const bool offload_on_evict = offload_config_.ShouldOffloadOnEvict();
+    const bool external_pool_enabled = external_pool_config_.enabled;
+    if (external_pool_enabled) {
+        LOG(INFO) << "External NVMe pool writeback enabled: evicted DRAM "
+                     "objects are written back by their owning store client "
+                     "before memory is released (max_tasks_per_heartbeat="
+                  << external_pool_config_.max_tasks_per_heartbeat
+                  << ", max_pending_tasks="
+                  << external_pool_config_.max_pending_tasks
+                  << ", task_timeout_ms="
+                  << external_pool_config_.task_timeout_ms << ")";
+    }
     if (offload_on_evict) {
         LOG(INFO) << "Offload-on-evict mode enabled: DRAM offload to "
                      "LOCAL_DISK will occur at eviction time instead of "
@@ -979,7 +1020,8 @@ MasterService::MasterService(const MasterServiceConfig& config)
             .worker_threads = config.eviction_worker_threads,
             .through_oplog = enable_oplog_,
             .allow_evict_soft_pinned = allow_evict_soft_pinned_objects_,
-            .offload_on_evict = offload_on_evict,
+            .offload_on_evict = offload_on_evict || external_pool_enabled,
+            .external_pool = external_pool_enabled,
             .offload = {.cap = offload_config_.OffloadCap(),
                         .force_evict = offload_config_.offload_force_evict,
                         .async = offload_async_},
@@ -2479,6 +2521,13 @@ void MasterService::EraseMetadata(metadata::Namespace& ns,
         // produces an orphan bucket.
         local_ssd_task_dispatcher_.RemoveOffloadFromAll(tenant_id, key);
     }
+    if (external_pool_config_.enabled) {
+        // No queued or in-flight external writeback task may outlive the
+        // object: a later heartbeat must never hand a client a task pointing
+        // at this object's released DRAM.
+        external_pool_dispatcher_.CancelTasksForObject(tenant_id.value(),
+                                                       key);
+    }
     state.ClearReplicationTask();
     ErasePromotionTaskIfPresent(state);
     dynamic_replication_.ClearPendingLocked(tenant_id, key, state);
@@ -2922,6 +2971,13 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
     bool quota_recompute_needed = false;
     {
         std::shared_lock<std::shared_mutex> snapshot_lock(master_state_mutex_);
+
+        if (external_pool_config_.enabled) {
+            // The client is gone: stop handing it external writeback tasks
+            // and apply the retry/release policy to its pending and in-flight
+            // tasks before its segments and replicas are swept.
+            AbortExternalPoolClientTasksLocked(job.client_id);
+        }
 
         {
             // Prepare whatever the client still owns and this job has not
@@ -9089,7 +9145,18 @@ size_t MasterService::GetKeyCount() const {
 
 auto MasterService::Ping(const UUID& client_id)
     -> tl::expected<PingResponse, ErrorCode> {
-    return PingResponse(view_version_, client_sessions_.Ping(client_id));
+    PingResponse response(view_version_, client_sessions_.Ping(client_id));
+    // With the external NVMe pool enabled the heartbeat response also carries
+    // the client's pending writeback tasks (the separate heartbeat RPC is
+    // folded into Ping).
+    if (external_pool_config_.enabled) {
+        auto tasks = ExternalPoolHeartbeat(client_id, true);
+        if (tasks) {
+            response.external_pool_writeback_tasks.emplace(
+                std::move(*tasks));
+        }
+    }
+    return response;
 }
 
 tl::expected<std::string, ErrorCode> MasterService::GetFsdir() const {
@@ -10639,6 +10706,12 @@ void MasterService::EvictionThreadFunc() {
         }
 
         const auto now = std::chrono::system_clock::now();
+        if (external_pool_config_.enabled) {
+            // Periodic sweep independent of heartbeat traffic: unreported
+            // tasks are retried once or released even if their client stops
+            // heartbeating altogether.
+            ReapExpiredExternalPoolTasks(now);
+        }
         double used_ratio = segment_pool_.GetMemoryUsage().used_ratio();
         bool mem_freed = false;
         if (offload_async_) {
@@ -10920,8 +10993,12 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
         // Async: a tracked copy ends by its entry's deadline, the entry with
         // it (EndExpiredOffloads). Ending the task alone here would leave
         // the entry holding its owner's room and refusing the key's next
-        // copy.
-        if (!task || (offload_async_ && task->token != 0)) {
+        // copy. External NVMe pool tasks are tracked (token + deadline) by
+        // ExternalPoolTaskDispatcher and handled by
+        // ReapExpiredExternalPoolTasks, so this sweep leaves them alone.
+        if (!task ||
+            (task->token != 0 &&
+             (offload_async_ || external_pool_config_.enabled))) {
             continue;
         }
         const auto ttl = task->start_time + put_start_release_timeout_sec_;

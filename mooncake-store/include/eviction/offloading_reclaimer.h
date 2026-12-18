@@ -40,6 +40,9 @@
 #include "types.h"
 
 namespace mooncake {
+namespace route {
+struct ObjectState;
+}
 namespace eviction {
 
 // Where offloads are queued.
@@ -65,6 +68,20 @@ class OffloadQueue {
     // appended to `mirror_clients`.
     virtual Pushed Push(const TenantId& tenant_id, const std::string& key,
                         Replica& source, std::vector<UUID>* mirror_clients) = 0;
+    // Whether this queue tracks an external NVMe pool writeback phase and
+    // therefore needs the object's runtime state. Disabled queues keep the
+    // original Push path unchanged.
+    [[nodiscard]] virtual bool ExternalPoolEnabled() const { return false; }
+    // Same as Push, with the object's runtime state available to queues that
+    // track an external writeback phase. Only called when ExternalPoolEnabled()
+    // is true.
+    virtual Pushed PushWithState(const TenantId& tenant_id,
+                                 const std::string& key, Replica& source,
+                                 route::ObjectState& state,
+                                 std::vector<UUID>* mirror_clients) {
+        (void)state;
+        return Push(tenant_id, key, source, mirror_clients);
+    }
     // Whether every destination is full, so no push can succeed now.
     [[nodiscard]] virtual bool AllFull() const { return false; }
 
