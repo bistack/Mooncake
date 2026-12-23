@@ -807,6 +807,31 @@ class ClassicBatchSubmit : public ::testing::Test {
     }
 };
 
+TEST_F(ClassicBatchSubmit, DeadlineCancelsBeforeDrainingClassicBatch) {
+    const auto until = Executor::Clock::now() + 100ms;
+    Transport::BatchID batch{};
+    bool observed_cancel = false;
+    transport->on_batch_submit = [&](auto id, const auto*) {
+        batch = id;
+        // Force the deadline to pass with a submitted, uncompleted task.
+        while (Executor::Clock::now() < until) std::this_thread::yield();
+    };
+    transport->poll_status = [&] {
+        observed_cancel = Transport::toBatchDesc(batch).cancelled.load();
+        return Transport::TransferStatusEnum::COMPLETED;
+    };
+    std::vector<uint8_t> states(1);
+    BatchTransferInfo info;
+    auto status =
+        engine.transferSyncBatch(1, 1, requests, until, states, &info);
+    EXPECT_TRUE(status.ok()) << status.ToString();
+    EXPECT_EQ(transport->submits.load(), 1);
+    EXPECT_TRUE(observed_cancel);
+    EXPECT_TRUE(info.all_drained);
+    EXPECT_EQ(info.stop_reason, BatchTransferStop::Deadline);
+    EXPECT_FALSE(info.retryable);
+}
+
 TEST_F(ClassicBatchSubmit, ArbitraryTransportNameAndRequestFieldsArePreserved) {
     auto unrelated = std::make_shared<BatchSubmitProbe>();
     unrelated->supported.store(false);

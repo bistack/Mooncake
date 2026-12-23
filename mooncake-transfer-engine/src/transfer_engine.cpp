@@ -1508,9 +1508,15 @@ struct TransferEngine::TESubBatchAdapter {
                   static_cast<uint8_t>(TransferStatusEnum::COMPLETED));
     }
     void wait(uint64_t) { std::this_thread::yield(); }
-    // Classic TE has no batch cancellation API. Continue polling within the
-    // shared drain deadline and report any transfer still in flight.
-    void cancel() {}
+    // Stop unposted Classic RDMA slices and retries before polling for
+    // completion. Already posted writes still require the drain below.
+    void cancel() {
+        auto status = engine.cancelBatch(sub_batch_id);
+        if (!status.ok()) {
+            LOG(WARNING) << "Synchronous batch cancellation failed: "
+                         << status.ToString();
+        }
+    }
     Executor::Result release() {
         const auto id = sub_batch_id;
         sub_batch_id = INVALID_BATCH_ID;
