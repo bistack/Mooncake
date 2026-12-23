@@ -354,10 +354,11 @@ TEST_F(ExternalPoolIntegrationTest, WritebackEvictionAndReadMerge) {
     const auto rewrite_deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(40);
     bool rewritten_evicted = false;
+    bool dram_evicted = false;
     int filler = 0;
     while (std::chrono::steady_clock::now() < rewrite_deadline &&
            !rewritten_evicted) {
-        // Sleep past the 50 ms read lease the check below grants.
+        // Allow background eviction to process the previous round.
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
         for (int i = 0; i < kFillersPerRound; ++i) {
             const std::string filler_key =
@@ -367,9 +368,12 @@ TEST_F(ExternalPoolIntegrationTest, WritebackEvictionAndReadMerge) {
             (void)PutWithRetry(writer_, filler_key, filler_payload, config,
                                /*attempts=*/40);
         }
-        auto query = reader_.client->Query(evicted_key);
-        if (!query.has_value() &&
-            query.error() == ErrorCode::OBJECT_NOT_FOUND) {
+        // Query renews the lease on the very key we want to evict. Probe
+        // the master without granting a lease or consulting the plugin.
+        auto resident = reader_.client->ProbeKey(evicted_key);
+        ASSERT_TRUE(resident.has_value()) << toString(resident.error());
+        if (!*resident) {
+            dram_evicted = true;
             auto exists = reader_.client->IsExist(evicted_key);
             if (exists.has_value() && *exists) {
                 const std::string reread =
@@ -380,8 +384,9 @@ TEST_F(ExternalPoolIntegrationTest, WritebackEvictionAndReadMerge) {
             }
         }
     }
+    ASSERT_TRUE(dram_evicted) << "rewritten key remained in DRAM";
     EXPECT_TRUE(rewritten_evicted)
-        << "rewritten key was not evicted/updated in the external pool";
+        << "external read did not return the updated payload after eviction";
 }
 
 TEST(ExternalPoolFallbackTest, GracefulWithoutPluginAndExplicitError) {
