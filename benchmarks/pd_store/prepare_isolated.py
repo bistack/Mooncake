@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 
-def render(root, target, role, install, batch_limit=16384):
+def render(root, target, role, install, batch_limit=1024):
     pd_path = root / "mooncake_connector.py"
     pd = pd_path.read_text()
     cfg = json.loads((root / "kv-transfer.json").read_text())
@@ -38,31 +38,50 @@ def render(root, target, role, install, batch_limit=16384):
             },
         ]
     if batch_limit < 0:
-        raise ValueError("Negative PD batch limit")
+        raise ValueError("Negative PD estimated slice limit")
     if is_p and batch_limit:
         send = """        ret_value = self.engine.batch_transfer_sync_write(
             remote_session, src_ptrs, dst_ptrs, lengths
         )"""
         assert pd.count(send) == 1
+        slice_bytes = int(os.environ.get("MC_SLICE_SIZE", "65536"))
+        if slice_bytes <= 0:
+            raise ValueError("Expected positive MC_SLICE_SIZE")
         pd = pd.replace(
             send,
             f"""        if not (len(src_ptrs) == len(dst_ptrs) == len(lengths)):
             raise ValueError("Mismatched PD buffer vectors")
         limit = {batch_limit}
-        if len(lengths) <= limit:
+        block = {slice_bytes}
+        # Bound estimated TE slices, including large contiguous descriptors.
+        # MR boundaries may cause the transport to split further.
+        def batches():
+            start = 0
+            used = 0
+            for i, size in enumerate(lengths):
+                cost = max(1, (size + block - 1) // block)
+                if used and used + cost > limit:
+                    yield src_ptrs[start:i], dst_ptrs[start:i], lengths[start:i]
+                    start, used = i, 0
+                if cost > limit:
+                    step = block * limit
+                    for offset in range(0, size, step):
+                        yield ([src_ptrs[i] + offset], [dst_ptrs[i] + offset],
+                               [min(step, size - offset)])
+                    start = i + 1
+                else:
+                    used += cost
+            if not start:
+                yield src_ptrs, dst_ptrs, lengths
+            elif used:
+                yield src_ptrs[start:], dst_ptrs[start:], lengths[start:]
+
+        for src, dst, sizes in batches():
             ret_value = self.engine.batch_transfer_sync_write(
-                remote_session, src_ptrs, dst_ptrs, lengths
+                remote_session, src, dst, sizes
             )
-        else:
-            # Each synchronous call must finish before the next. A partial
-            # failure fails the whole logical transfer without sending its tail.
-            for begin in range(0, len(lengths), limit):
-                span = slice(begin, begin + limit)
-                ret_value = self.engine.batch_transfer_sync_write(
-                    remote_session, src_ptrs[span], dst_ptrs[span], lengths[span]
-                )
-                if ret_value != 0:
-                    break""",
+            if ret_value != 0:
+                break""",
         )
     compile(pd, str(pd_path), "exec")
     if install:
@@ -74,7 +93,7 @@ def render(root, target, role, install, batch_limit=16384):
         sorted(set(config["device_name"].values())),
         "Store",
         "as configured" if is_p else "owner only",
-        "PD batch limit",
+        "PD estimated slice limit",
         batch_limit,
         flush=True,
     )
@@ -87,5 +106,5 @@ if __name__ == "__main__":
         Path(sys.argv[2]),
         sys.argv[3],
         sys.argv[4] == "install",
-        int(sys.argv[5]) if len(sys.argv) > 5 else 16384,
+        int(sys.argv[5]) if len(sys.argv) > 5 else 1024,
     )

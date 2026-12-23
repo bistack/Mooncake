@@ -18,10 +18,13 @@ directory and a writable copy of the image's connector package.
 * Run `python check_sender.py GENERATED CONNECTOR_DIR ROLE` before installation
   for roles p0, p1 and d. The mock checks boundary sizes, order and failure
   propagation. It does not measure network performance.
-* Run `python prepare_isolated.py GENERATED CONNECTOR_DIR ROLE install 16384`.
+* Run `python prepare_isolated.py GENERATED CONNECTOR_DIR ROLE install 1024`.
   Both producers use the same cache prefix. The helper preserves the image's
   eight GPU-local NICs and sender concurrency. The last argument limits the
-  number of descriptors per synchronous write. Zero disables splitting.
+  estimated number of RDMA slices per synchronous write. The default slice
+  is 64 KiB. Set MC_SLICE_SIZE consistently during configuration and
+  execution. Registration boundaries may split slices further. Zero disables
+  splitting.
   A failed chunk stops the logical send. Earlier writes are not rolled back.
   Each call has the release engine's own timeout.
 * Configure the external pool library, client options, Store configuration and

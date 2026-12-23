@@ -1,4 +1,5 @@
 import ast
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -34,26 +35,44 @@ def test(root, target, role):
     write = ctx.engine.batch_transfer_sync_write
     write.return_value = 0
     ids = list(range(70010))
-    assert run(ctx, "a", ids, ids, ids) == 0
-    assert write.call_count == 5
-    for j in (1, 2, 3):
-        assert [i for c in write.call_args_list for i in c.args[j]] == ids
+    unit = int(os.environ.get("MC_SLICE_SIZE", "65536"))
+    lengths = [unit] * len(ids)
+    assert run(ctx, "a", ids, ids, lengths) == 0
+    assert write.call_count == 69
+    for j, ref in enumerate((ids, ids, lengths), 1):
+        assert [i for c in write.call_args_list for i in c.args[j]] == ref
     ctx.xfer_stats.record_transfer.assert_called_once()
     write.reset_mock()
     write.side_effect = [0, -1]
-    assert run(ctx, "a", ids, ids, ids) == -1 and write.call_count == 2
+    assert run(ctx, "a", ids, ids, lengths) == -1 and write.call_count == 2
     ctx.xfer_stats.record_failed_transfer.assert_called_once()
     write.reset_mock()
     write.side_effect = None
-    for size in (1, 16384, 16385):
+    for size in (1, 1024, 1025):
         items = ids[:size]
-        assert run(ctx, "a", items, items, items) == 0
-        assert write.call_count == (size + 16383) // 16384
-        assert max(len(c.args[1]) for c in write.call_args_list) <= 16384
-        if size <= 16384:
+        assert run(ctx, "a", items, items, lengths[:size]) == 0
+        assert write.call_count == (size + 1023) // 1024
+        assert max(len(c.args[1]) for c in write.call_args_list) <= 1024
+        if size <= 1024:
             assert write.call_args.args[1] is items
         write.reset_mock()
-    print("PASS: PD boundaries, 70010 descriptors, partial failure")
+    # A single large descriptor and a short tail must preserve both offsets.
+    cap = 1024 * unit
+    sizes = [1, cap * 2 + 7, unit + 1, 1023 * unit]
+    assert run(ctx, "a", [2, 4, 6, 8], [3, 5, 7, 9], sizes) == 0
+    assert [c.args[1:] for c in write.call_args_list] == [
+        ([2], [3], [1]),
+        ([4], [5], [cap]),
+        ([4 + cap], [5 + cap], [cap]),
+        ([4 + 2 * cap], [5 + 2 * cap], [7]),
+        ([6], [7], [unit + 1]),
+        ([8], [9], [1023 * unit]),
+    ]
+    write.reset_mock()
+    write.side_effect = [0, -1]
+    assert run(ctx, "a", [1], [2], [3 * cap]) == -1
+    assert write.call_count == 2
+    print("PASS: PD slice limits, offsets, 70010 descriptors, partial failure")
 
 
 if __name__ == "__main__":
