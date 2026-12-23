@@ -6812,7 +6812,7 @@ RealClient::batch_get_into_internal(const std::vector<std::string> &keys,
                   << keys.size()
                   << " dram_keys=" << (keys.size() - external_keys.size())
                   << " external_keys=" << external_keys.size()
-                  << " external_get_batch_rpcs="
+                  << " external_get_batches_requested="
                   << (external_keys.empty() ? 0 : 1)
                   << " fallback_external_keys=" << fallback_keys.size()
                   << " data_phase_ms=" << timing.meta_phase_us / 1000.0
@@ -9210,7 +9210,7 @@ RealClient::batch_get_into_multi_buffers_internal(
                   << num_keys
                   << " dram_keys=" << (num_keys - external_keys.size())
                   << " external_keys=" << external_keys.size()
-                  << " external_get_batch_rpcs=1"
+                  << " external_get_batches_requested=1"
                   << " fallback_external_keys=" << fallback_keys.size()
                   << " data_phase_ms=" << data_timing.meta_phase_us / 1000.0
                   << " data_overlapped=" << (data_timing.overlapped ? 1 : 0);

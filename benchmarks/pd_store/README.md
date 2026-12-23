@@ -40,3 +40,13 @@ simultaneous Put calls on one handle. The default is serial. Limit outstanding
 tasks per owner with MOONCAKE_EXTERNAL_POOL_MAX_TASKS. Monitor successful
 writebacks and errors directly. Allocated and evicted DRAM bytes are not
 external write counters.
+
+For large FBS reads, set `MOONCAKE_EXTERNAL_POOL_READ_BATCH_KEYS=24` on the
+producers to limit each plugin call after deduplication. Unset or zero keeps
+one call. Allocate enough `MOONCAKE_EXTERNAL_POOL_STAGE_BUFFERS` for concurrent
+calls. For example, 96 slots allow four simultaneous 24-key reads per client
+if every key fits one slot. The memory cost per process is the number of slots
+times the payload capacity plus a 64-byte header per slot. The direct read
+path also needs a plugin supporting registration. Monitor direct_keys, pinned_keys,
+per-key results and plugin deadlines. A batch selection count alone cannot
+establish read success. Each sub-batch has its own plugin deadline.

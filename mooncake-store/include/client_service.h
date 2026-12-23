@@ -222,8 +222,8 @@ class Client {
         std::unordered_map<std::string, std::vector<Slice>>& slices,
         bool group_by_target = false);
 
-    // External-pool-only batch data read: one backend get_batch call for all
-    // keys. No metadata is queried.
+    // External-only data read. The client may split the deduplicated
+    // keys into bounded staging batches. No metadata is queried.
     std::vector<tl::expected<void, ErrorCode>> BatchGetExternalData(
         const std::vector<std::string>& object_keys,
         const std::unordered_map<std::string, std::vector<Slice>>& slices);

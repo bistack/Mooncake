@@ -1,5 +1,6 @@
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <chrono>
 #include <future>
 #include <cstdint>
@@ -451,129 +452,168 @@ std::vector<tl::expected<void, ErrorCode>> Client::ExternalPoolGetBatch(
         const auto runtime_accelerator =
             device::GetAcceleratorRegistry().RuntimeAccelerators();
         PinnedStagingPool* stage_slab = external_pool_stage_pool_.get();
-        auto backend_slices = unique_slices;
-        std::vector<PinnedStagingPool::Buffer> staging(unique_keys.size());
-        std::vector<bool> staged(unique_keys.size(), false);
-        size_t staged_keys = 0;
-        size_t pinned_keys = 0;
-        size_t direct_keys = 0;
-        size_t staged_bytes = 0;
-        for (size_t i = 0; i < unique_slices.size(); ++i) {
-            size_t total = 0;
-            bool has_device_destination = false;
-            for (const auto& slice : unique_slices[i]) {
-                if (runtime_accelerator.FindDeviceForPointer(slice.ptr) !=
-                    nullptr) {
-                    has_device_destination = true;
-                }
-                total += slice.size;
-            }
-            if (!has_device_destination || total == 0) {
-                continue;
-            }
-            if (stage_slab != nullptr) {
-                staging[i] = stage_slab->Acquire(total);
-            } else {
-                staging[i] = PinnedStagingPool::Buffer::FromPoolBuffer(
-                    pinned_buffer_pool_->Acquire(total));
-            }
-            backend_slices[i].assign(1, Slice{staging[i].data, total});
-            staged[i] = true;
-            ++staged_keys;
-            staged_bytes += total;
-            if (staging[i].pinned) {
-                ++pinned_keys;
-                if (staging[i].direct) {
-                    ++direct_keys;
-                }
-            } else {
-                LOG(WARNING) << "external_pool_read_stage pinned allocation "
-                                "unavailable, "
-                                "falling back to pageable staging key="
-                             << unique_keys[i] << ", bytes=" << total;
+        // Bound the device staging footprint *before* acquiring slots. An
+        // oversized batch would force the entire plugin call off direct I/O.
+        // Split after deduplication so repeated keys are still read once.
+        size_t limit = unique_keys.size();
+        if (const char* raw =
+                std::getenv("MOONCAKE_EXTERNAL_POOL_READ_BATCH_KEYS")) {
+            char* end = nullptr;
+            const long n = std::strtol(raw, &end, 10);
+            if (end != raw && *end == 0 && n > 0) {
+                limit = std::min(limit, static_cast<size_t>(n));
             }
         }
-        if (staged_keys > 0) {
-            LOG(INFO) << "external_pool_read_stage op=get_batch keys="
-                      << staged_keys << " direct_keys=" << direct_keys
-                      << " pinned_keys=" << pinned_keys
-                      << " bytes=" << staged_bytes
-                      << " total_keys=" << unique_keys.size();
-        }
-        std::vector<ExternalPoolGetResult> item_results;
-        auto status = external_pool_backend_->GetBatch(
-            tenant_id(), unique_keys, backend_slices, &item_results);
-        external_pool_get_batch_rpcs_.fetch_add(1, std::memory_order_relaxed);
-        std::vector<tl::expected<void, ErrorCode>> unique_statuses(
-            unique_keys.size());
-        if (!status.ok()) {
-            LOG(WARNING) << "External pool get_batch failed keys="
-                         << unique_keys.size() << ", error="
-                         << (status.message.empty() ? toString(status.code)
-                                                    : status.message);
-            for (auto& entry : unique_statuses) {
-                entry = tl::unexpected(status.code);
+        auto read_batch = [&](const std::vector<std::string>& batch_keys,
+                              const std::vector<std::vector<Slice>>&
+                                  batch_slices) {
+            auto backend_slices = batch_slices;
+            std::vector<PinnedStagingPool::Buffer> staging(batch_keys.size());
+            std::vector<bool> staged(batch_keys.size(), false);
+            size_t staged_keys = 0;
+            size_t pinned_keys = 0;
+            size_t direct_keys = 0;
+            size_t staged_bytes = 0;
+            for (size_t i = 0; i < batch_slices.size(); ++i) {
+                size_t total = 0;
+                bool has_device_destination = false;
+                for (const auto& slice : batch_slices[i]) {
+                    if (runtime_accelerator.FindDeviceForPointer(slice.ptr) !=
+                        nullptr) {
+                        has_device_destination = true;
+                    }
+                    total += slice.size;
+                }
+                if (!has_device_destination || total == 0) {
+                    continue;
+                }
+                if (stage_slab != nullptr) {
+                    staging[i] = stage_slab->Acquire(total);
+                } else {
+                    staging[i] = PinnedStagingPool::Buffer::FromPoolBuffer(
+                        pinned_buffer_pool_->Acquire(total));
+                }
+                backend_slices[i].assign(1, Slice{staging[i].data, total});
+                staged[i] = true;
+                ++staged_keys;
+                staged_bytes += total;
+                if (staging[i].pinned) {
+                    ++pinned_keys;
+                    if (staging[i].direct) {
+                        ++direct_keys;
+                    }
+                } else {
+                    LOG(WARNING)
+                        << "external_pool_read_stage pinned allocation "
+                           "unavailable, "
+                           "falling back to pageable staging key="
+                        << batch_keys[i] << ", bytes=" << total;
+                }
             }
-        } else {
-            for (size_t i = 0; i < unique_keys.size(); ++i) {
-                if (i < item_results.size() &&
-                    item_results[i].code == ErrorCode::OK) {
-                    if (staged[i]) {
-                        size_t offset = 0;
-                        bool copied = true;
-                        for (const auto& slice : unique_slices[i]) {
-                            if (slice.size == 0) {
+            if (staged_keys > 0) {
+                LOG(INFO) << "external_pool_read_stage op=get_batch keys="
+                          << staged_keys << " direct_keys=" << direct_keys
+                          << " pinned_keys=" << pinned_keys
+                          << " bytes=" << staged_bytes
+                          << " total_keys=" << batch_keys.size();
+            }
+            std::vector<ExternalPoolGetResult> item_results;
+            auto status = external_pool_backend_->GetBatch(
+                tenant_id(), batch_keys, backend_slices, &item_results);
+            external_pool_get_batch_rpcs_.fetch_add(1,
+                                                    std::memory_order_relaxed);
+            std::vector<tl::expected<void, ErrorCode>> statuses(
+                batch_keys.size());
+            if (!status.ok()) {
+                LOG(WARNING) << "External pool get_batch failed keys="
+                             << batch_keys.size() << ", error="
+                             << (status.message.empty() ? toString(status.code)
+                                                        : status.message);
+                for (auto& entry : statuses) {
+                    entry = tl::unexpected(status.code);
+                }
+            } else {
+                for (size_t i = 0; i < batch_keys.size(); ++i) {
+                    if (i < item_results.size() &&
+                        item_results[i].code == ErrorCode::OK) {
+                        if (staged[i]) {
+                            size_t offset = 0;
+                            bool copied = true;
+                            for (const auto& slice : batch_slices[i]) {
+                                if (slice.size == 0) {
+                                    continue;
+                                }
+                                if (!runtime_accelerator.CopyFromHost(
+                                        slice.ptr, staging[i].data + offset,
+                                        slice.size)) {
+                                    LOG(ERROR)
+                                        << "External pool host-to-device copy "
+                                           "failed key="
+                                        << batch_keys[i]
+                                        << ", destination=" << slice.ptr
+                                        << ", size=" << slice.size;
+                                    copied = false;
+                                    break;
+                                }
+                                offset += slice.size;
+                            }
+                            if (!copied) {
+                                statuses[i] =
+                                    tl::unexpected(ErrorCode::TRANSFER_FAIL);
                                 continue;
                             }
-                            if (!runtime_accelerator.CopyFromHost(
-                                    slice.ptr, staging[i].data + offset,
-                                    slice.size)) {
-                                LOG(ERROR)
-                                    << "External pool host-to-device copy "
-                                       "failed key="
-                                    << unique_keys[i]
-                                    << ", destination=" << slice.ptr
-                                    << ", size=" << slice.size;
-                                copied = false;
-                                break;
-                            }
-                            offset += slice.size;
                         }
-                        if (!copied) {
-                            unique_statuses[i] =
-                                tl::unexpected(ErrorCode::TRANSFER_FAIL);
-                            continue;
+                        statuses[i] = {};
+                    } else if (i < item_results.size()) {
+                        if (item_results[i].code !=
+                            ErrorCode::OBJECT_NOT_FOUND) {
+                            LOG(WARNING)
+                                << "External pool get failed key="
+                                << batch_keys[i]
+                                << ", error=" << toString(item_results[i].code);
                         }
+                        statuses[i] = tl::unexpected(item_results[i].code);
+                    } else {
+                        statuses[i] = tl::unexpected(ErrorCode::INTERNAL_ERROR);
                     }
-                    unique_statuses[i] = {};
-                } else if (i < item_results.size()) {
-                    if (item_results[i].code != ErrorCode::OBJECT_NOT_FOUND) {
-                        LOG(WARNING)
-                            << "External pool get failed key=" << unique_keys[i]
-                            << ", error=" << toString(item_results[i].code);
-                    }
-                    unique_statuses[i] = tl::unexpected(item_results[i].code);
-                } else {
-                    unique_statuses[i] =
-                        tl::unexpected(ErrorCode::INTERNAL_ERROR);
                 }
             }
+            for (size_t i = 0; i < staging.size(); ++i) {
+                if (!staged[i]) {
+                    continue;
+                }
+                if (stage_slab != nullptr) {
+                    stage_slab->Release(std::move(staging[i]));
+                } else {
+                    pinned_buffer_pool_->Release(
+                        std::move(staging[i].fallback));
+                }
+            }
+            return statuses;
+        };
+        std::vector<tl::expected<void, ErrorCode>> unique_statuses;
+        if (limit == unique_keys.size()) {
+            unique_statuses = read_batch(unique_keys, unique_slices);
+        } else {
+            unique_statuses.reserve(unique_keys.size());
+            for (size_t begin = 0; begin < unique_keys.size(); begin += limit) {
+                const size_t end = std::min(begin + limit, unique_keys.size());
+                auto batch = read_batch(
+                    {unique_keys.begin() + begin, unique_keys.begin() + end},
+                    {unique_slices.begin() + begin,
+                     unique_slices.begin() + end});
+                unique_statuses.insert(unique_statuses.end(), batch.begin(),
+                                       batch.end());
+            }
+            VLOG(1) << "External pool read keys=" << unique_keys.size()
+                    << " batch_limit=" << limit << " get_batch_rpcs="
+                    << (unique_keys.size() + limit - 1) / limit;
         }
         for (size_t i = 0; i < keys.size(); ++i) {
             if (position_to_unique[i] == SIZE_MAX) {
                 results[i] = immediate[i];
             } else {
                 results[i] = unique_statuses[position_to_unique[i]];
-            }
-        }
-        for (size_t i = 0; i < staging.size(); ++i) {
-            if (!staged[i]) {
-                continue;
-            }
-            if (stage_slab != nullptr) {
-                stage_slab->Release(std::move(staging[i]));
-            } else {
-                pinned_buffer_pool_->Release(std::move(staging[i].fallback));
             }
         }
         return results;

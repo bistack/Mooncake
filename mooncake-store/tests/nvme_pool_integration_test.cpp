@@ -725,6 +725,34 @@ class ExternalPoolReadMergeTest : public ::testing::Test {
     bool env_saved_ = false;
 };
 
+TEST_F(ExternalPoolReadMergeTest, BoundedReadsKeepOrderAndDuplicateResults) {
+    std::vector<std::string> keys{"a", "b", "missing", "c",
+                                  "a", "d", "missing", "invalid"};
+    std::unordered_map<std::string, std::vector<Slice>> buffers;
+    std::vector<std::string> data(5, std::string(4096, '0'));
+    for (size_t i = 0; i < data.size(); ++i) {
+        const std::string key = i == 4 ? "missing" : std::string(1, 'a' + i);
+        if (i != 4) fake_->PutObject(key, MakePayload(4096, 11 + i));
+        buffers[key] = {{data[i].data(), data[i].size()}};
+    }
+    const char* name = "MOONCAKE_EXTERNAL_POOL_READ_BATCH_KEYS";
+    const auto saved = SaveEnv(name);
+    setenv(name, "2", 1);
+    auto results = runtime_.client->BatchGetExternalData(keys, buffers);
+    RestoreEnv(name, saved);
+    ASSERT_EQ(results.size(), keys.size());
+    EXPECT_EQ(fake_->GetBatchCalls(), 3u);
+    for (size_t i : {0, 1, 3, 4, 5}) EXPECT_TRUE(results[i]);
+    for (size_t i : {2, 6}) {
+        ASSERT_FALSE(results[i]);
+        EXPECT_EQ(results[i].error(), ErrorCode::OBJECT_NOT_FOUND);
+    }
+    ASSERT_FALSE(results.back());
+    EXPECT_EQ(results.back().error(), ErrorCode::INVALID_PARAMS);
+    for (size_t i = 0; i < 4; ++i)
+        EXPECT_EQ(data[i], MakePayload(4096, 11 + i));
+}
+
 TEST_F(ExternalPoolReadMergeTest, ReadMergeCoversAllHitCombinationsAndErrors) {
     constexpr size_t kSize = 4096;
     ReplicateConfig config;

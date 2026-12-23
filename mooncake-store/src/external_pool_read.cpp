@@ -256,7 +256,8 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWithMergedMeta(
               << object_keys.size() << " dram_keys=" << dram_keys.size()
               << " external_keys=" << ext_keys.size()
               << " dram_batch_rpcs=" << (dram_keys.empty() ? 0 : 1)
-              << " external_get_batch_rpcs=" << (ext_keys.empty() ? 0 : 1)
+              << " external_get_batches_requested="
+              << (ext_keys.empty() ? 0 : 1)
               << " dram_ms=" << timing.master_us / 1000.0
               << " external_ms=" << timing.external_us / 1000.0
               << " data_phase_ms=" << timing.meta_phase_us / 1000.0
