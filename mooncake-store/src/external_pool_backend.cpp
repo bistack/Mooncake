@@ -2,7 +2,6 @@
 
 #include <dlfcn.h>
 
-#include <cstring>
 #include <utility>
 
 #include "nvme_pool_plugin.h"
@@ -78,9 +77,8 @@ class DynamicExternalPoolBackend final : public ExternalPoolBackend {
             dlclose(library);
             return nullptr;
         }
-        using GetApiFn = mooncake_nvme_pool_get_api_fn;
-        const auto get_api = reinterpret_cast<GetApiFn>(symbol);
-        const mooncake_nvme_pool_api_t* api = get_api();
+        const mooncake_nvme_pool_api_t* api =
+            reinterpret_cast<mooncake_nvme_pool_get_api_fn>(symbol)();
         if (api == nullptr) {
             *error = "plugin " + config.library_path +
                      " returned a null API table";
@@ -123,9 +121,12 @@ class DynamicExternalPoolBackend final : public ExternalPoolBackend {
         if (name.empty()) {
             name = config.library_path;
         }
+        // The library is never dlclose()d: plugins may embed RPC runtimes or
+        // background threads whose teardown is not guaranteed to be
+        // synchronous with close(), and dlclose() could unmap code those
+        // threads still reference.
         return std::shared_ptr<DynamicExternalPoolBackend>(
-            new DynamicExternalPoolBackend(library, api, handle,
-                                          std::move(name)));
+            new DynamicExternalPoolBackend(api, handle, std::move(name)));
     }
 
     ~DynamicExternalPoolBackend() override {
@@ -133,11 +134,6 @@ class DynamicExternalPoolBackend final : public ExternalPoolBackend {
             api_->close(handle_);
             handle_ = nullptr;
         }
-        // Intentionally keep the plugin library mapped for the process
-        // lifetime. Plugins may embed RPC runtimes or background threads
-        // whose teardown is not guaranteed to be synchronous with close(),
-        // and dlclose() could unmap code those threads still reference.
-        library_ = nullptr;
     }
 
     const std::string& name() const override { return name_; }
@@ -220,16 +216,14 @@ class DynamicExternalPoolBackend final : public ExternalPoolBackend {
         for (size_t i = 0; i < keys.size(); ++i) {
             (*results)[i].code =
                 MapPluginStatus(plugin_results[i].status, {}).code;
-            (*results)[i].bytes_read = plugin_results[i].bytes_read;
         }
         return ExternalPoolStatus::Ok();
     }
 
    private:
-    DynamicExternalPoolBackend(void* library,
-                               const mooncake_nvme_pool_api_t* api,
+    DynamicExternalPoolBackend(const mooncake_nvme_pool_api_t* api,
                                mooncake_nvme_pool_t* handle, std::string name)
-        : library_(library), api_(api), handle_(handle), name_(std::move(name)) {}
+        : api_(api), handle_(handle), name_(std::move(name)) {}
 
     static std::string TakeError(const mooncake_nvme_pool_api_t* api,
                                  char* errmsg) {
@@ -243,7 +237,6 @@ class DynamicExternalPoolBackend final : public ExternalPoolBackend {
         return message;
     }
 
-    void* library_ = nullptr;
     const mooncake_nvme_pool_api_t* api_ = nullptr;
     mooncake_nvme_pool_t* handle_ = nullptr;
     std::string name_;
@@ -253,10 +246,7 @@ class DynamicExternalPoolBackend final : public ExternalPoolBackend {
 
 std::shared_ptr<ExternalPoolBackend> CreateDynamicExternalPoolBackend(
     const ExternalPoolConfig& config, std::string* error) {
-    std::string local_error;
-    auto backend = DynamicExternalPoolBackend::Open(
-        config, error != nullptr ? error : &local_error);
-    return backend;
+    return DynamicExternalPoolBackend::Open(config, error);
 }
 
 }  // namespace mooncake

@@ -7226,7 +7226,7 @@ RealClient::batch_get_into_internal(const std::vector<std::string> &keys,
         std::unordered_map<std::string, std::vector<Slice>> external_slices;
         std::vector<uint64_t> external_sizes;
         for (size_t i = 0; i < keys.size(); ++i) {
-            const auto &entry = merged.keys[i];
+            const auto &entry = merged[i];
             if (entry.decision.source == ExternalPoolReadSource::kExternal) {
                 query_results.emplace_back(
                     tl::unexpected(ErrorCode::OBJECT_NOT_FOUND));
@@ -7286,7 +7286,7 @@ RealClient::batch_get_into_internal(const std::vector<std::string> &keys,
         std::unordered_map<std::string, std::vector<Slice>> fallback_slices;
         std::vector<uint64_t> fallback_sizes;
         for (size_t i = 0; i < keys.size(); ++i) {
-            const auto &entry = merged.keys[i];
+            const auto &entry = merged[i];
             if (entry.decision.source != ExternalPoolReadSource::kDram) {
                 continue;
             }
@@ -7322,9 +7322,7 @@ RealClient::batch_get_into_internal(const std::vector<std::string> &keys,
                 }
             }
         }
-        if (!external_keys.empty() && timing.overlapped) {
-            client_->ObserveExternalPoolDataPhase(timing);
-        }
+        client_->ObserveExternalPoolDataPhase(timing);
         LOG(INFO) << "external_pool_read_merge op=batch_get_into keys="
                   << keys.size() << " dram_keys="
                   << (keys.size() - external_keys.size())
@@ -9482,7 +9480,7 @@ RealClient::batch_get_into_multi_buffers_internal(
     // one external exists_batch run in parallel and are merged per key (DRAM
     // hit preferred); keys resolved to the external pool are read separately.
     const bool external_pool = client_->HasExternalPoolBackend();
-    ExternalPoolMergedBatchMeta merged;
+    std::vector<ExternalPoolMergedKeyMeta> merged;
     std::vector<size_t> external_indices;
     std::vector<std::string> external_keys;
     std::unordered_map<std::string, std::vector<Slice>> external_slices;
@@ -9493,7 +9491,7 @@ RealClient::batch_get_into_multi_buffers_internal(
         merged = client_->BatchQueryMerged(keys);
         query_results.reserve(num_keys);
         for (size_t i = 0; i < num_keys; ++i) {
-            const auto &entry = merged.keys[i];
+            const auto &entry = merged[i];
             if (entry.decision.source == ExternalPoolReadSource::kExternal) {
                 query_results.emplace_back(
                     tl::unexpected(ErrorCode::OBJECT_NOT_FOUND));
@@ -9985,7 +9983,7 @@ RealClient::batch_get_into_multi_buffers_internal(
         std::unordered_map<std::string, std::vector<Slice>> fallback_slices;
         std::vector<uint64_t> fallback_sizes;
         for (size_t i = 0; i < num_keys; ++i) {
-            const auto &entry = merged.keys[i];
+            const auto &entry = merged[i];
             if (entry.decision.source != ExternalPoolReadSource::kDram) {
                 continue;
             }
@@ -10024,15 +10022,12 @@ RealClient::batch_get_into_multi_buffers_internal(
                 }
             }
         }
-        if (data_timing.overlapped) {
-            client_->ObserveExternalPoolDataPhase(data_timing);
-        }
+        client_->ObserveExternalPoolDataPhase(data_timing);
         LOG(INFO) << "external_pool_read_merge op=batch_get_into_multi keys="
-                  << num_keys << " dram_keys="
-                  << (num_keys - external_keys.size())
+                  << num_keys
+                  << " dram_keys=" << (num_keys - external_keys.size())
                   << " external_keys=" << external_keys.size()
-                  << " external_get_batch_rpcs="
-                  << (external_keys.empty() ? 0 : 1)
+                  << " external_get_batch_rpcs=1"
                   << " fallback_external_keys=" << fallback_keys.size()
                   << " data_phase_ms=" << data_timing.meta_phase_us / 1000.0
                   << " data_overlapped=" << (data_timing.overlapped ? 1 : 0);

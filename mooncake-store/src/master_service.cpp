@@ -385,27 +385,23 @@ struct MasterService::MemoryEviction {
             return eviction_.external_pool_enabled;
         }
 
-        // Async, each copy is tracked in flight and refused (kOwnerFull) by
-        // an owner without room.
         Pushed PushWithState(const TenantId& tenant_id, const std::string& key,
                              Replica& source, route::ObjectState& state,
                              std::vector<UUID>* mirror_clients) override {
-            if (eviction_.external_pool_enabled) {
-                Pushed pushed;
-                const auto queued = service_.PushExternalPoolWriteback(
-                    ObjectIdentity{tenant_id, key}, source, state,
-                    mirror_clients);
-                if (queued) {
-                    pushed.result = Pushed::Result::kQueued;
-                    pushed.token = *queued;
-                } else if (queued.error() == ErrorCode::KEYS_ULTRA_LIMIT) {
-                    pushed.result = Pushed::Result::kOwnerFull;
-                }
-                return pushed;
+            Pushed pushed;
+            const auto queued = service_.PushExternalPoolWriteback(
+                ObjectIdentity{tenant_id, key}, source, state, mirror_clients);
+            if (queued) {
+                pushed.result = Pushed::Result::kQueued;
+                pushed.token = *queued;
+            } else if (queued.error() == ErrorCode::KEYS_ULTRA_LIMIT) {
+                pushed.result = Pushed::Result::kOwnerFull;
             }
-            return Push(tenant_id, key, source, mirror_clients);
+            return pushed;
         }
 
+        // Async, each copy is tracked in flight and refused (kOwnerFull) by
+        // an owner without room.
         Pushed Push(const TenantId& tenant_id, const std::string& key,
                     Replica& source,
                     std::vector<UUID>* mirror_clients) override {
@@ -934,9 +930,11 @@ MasterService::MasterService(const MasterServiceConfig& config)
     const bool offload_on_evict = offload_config_.ShouldOffloadOnEvict();
     const bool external_pool_enabled = external_pool_config_.enabled;
     if (external_pool_enabled) {
-        LOG(INFO) << "External NVMe pool writeback enabled: evicted DRAM "
-                     "objects are written back by their owning store client "
-                     "before memory is released (max_tasks_per_heartbeat="
+        LOG(INFO) << "External NVMe pool writeback enabled: DRAM objects "
+                     "are queued at PutEnd and written back by their owning "
+                     "store client via the Ping heartbeat (DRAM kept until "
+                     "eviction; eviction queues what PutEnd could not; "
+                     "max_tasks_per_heartbeat="
                   << external_pool_config_.max_tasks_per_heartbeat
                   << ", max_pending_tasks="
                   << external_pool_config_.max_pending_tasks
@@ -2972,12 +2970,10 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
     {
         std::shared_lock<std::shared_mutex> snapshot_lock(master_state_mutex_);
 
-        if (external_pool_config_.enabled) {
-            // The client is gone: stop handing it external writeback tasks
-            // and apply the retry/release policy to its pending and in-flight
-            // tasks before its segments and replicas are swept.
-            AbortExternalPoolClientTasksLocked(job.client_id);
-        }
+        // The client is gone: stop handing it external writeback tasks and
+        // apply the retry/release policy to its pending and in-flight tasks
+        // before its segments and replicas are swept.
+        AbortExternalPoolClientTasksLocked(job.client_id);
 
         {
             // Prepare whatever the client still owns and this job has not
@@ -6738,6 +6734,48 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
 void MasterService::FinishWritePublicationLocked(MetadataAccessorRW& accessor,
                                                  ReplicaType replica_type) {
     auto& metadata = accessor.Get();
+    // Eager external NVMe pool writeback: queue the object as soon as its
+    // write publishes, without waiting for memory eviction. The task is
+    // delivered by the existing Ping heartbeat to the owning store client;
+    // once it lands the DRAM replica stays as the fast tier.
+    if (replica_type != ReplicaType::DFS && external_pool_config_.enabled &&
+        accessor.GetState().external_writeback_state() ==
+            route::ExternalWritebackState::kNone &&
+        !accessor.GetState().offloading_task() &&
+        !metadata.HasReplica([](const Replica& replica) {
+            return replica.is_dfs_replica() && replica.is_processing();
+        })) {
+        const ObjectIdentity object_id{accessor.GetTenantId(),
+                                       accessor.GetKey()};
+        auto& state = accessor.GetState();
+        ReplicaPin source_pin;
+        std::vector<UUID> mirror_clients;
+        uint64_t token = 0;
+        metadata.VisitReplicas(
+            [](const Replica& replica) {
+                return replica.is_completed() && replica.is_memory_replica();
+            },
+            [this, &object_id, &state, &source_pin, &mirror_clients,
+             &token](Replica& replica) {
+                if (source_pin.Active()) {
+                    return;
+                }
+                auto result = PushExternalPoolWriteback(object_id, replica,
+                                                        state, &mirror_clients,
+                                                        /*eager=*/true);
+                if (result) {
+                    token = *result;
+                    source_pin = replica.Pin();
+                }
+            });
+        if (source_pin.Active()) {
+            const ReplicaID source_id = source_pin.replica_id();
+            state.EmplaceOffloadingTask(
+                {source_id, std::chrono::system_clock::now(),
+                 std::move(mirror_clients), std::move(source_pin), std::nullopt,
+                 token});
+        }
+    }
     if (replica_type != ReplicaType::DFS &&
         offload_config_.ShouldOffloadOnPutEnd() &&
         !accessor.GetState().offloading_task() &&
@@ -7274,6 +7312,11 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                     return tl::make_unexpected(
                         ErrorCode::OBJECT_HAS_REPLICATION_TASK);
                 }
+                // The key is taken over for new contents: what the external
+                // pool holds of it no longer counts, so the publication at
+                // UpsertEnd queues a fresh writeback.
+                state.SetExternalWritebackState(
+                    route::ExternalWritebackState::kNone);
 
                 // Preempt an in-progress Put/Upsert on the same key.  The
                 // previous writer's PROCESSING replicas are moved to
@@ -9150,7 +9193,7 @@ auto MasterService::Ping(const UUID& client_id)
     // the client's pending writeback tasks (the separate heartbeat RPC is
     // folded into Ping).
     if (external_pool_config_.enabled) {
-        auto tasks = ExternalPoolHeartbeat(client_id, true);
+        auto tasks = ExternalPoolHeartbeat(client_id);
         if (tasks) {
             response.external_pool_writeback_tasks.emplace(
                 std::move(*tasks));
@@ -10706,12 +10749,10 @@ void MasterService::EvictionThreadFunc() {
         }
 
         const auto now = std::chrono::system_clock::now();
-        if (external_pool_config_.enabled) {
-            // Periodic sweep independent of heartbeat traffic: unreported
-            // tasks are retried once or released even if their client stops
-            // heartbeating altogether.
-            ReapExpiredExternalPoolTasks(now);
-        }
+        // Periodic sweep independent of heartbeat traffic: unreported tasks
+        // are retried once or released even if their client stops heartbeating
+        // altogether.
+        ReapExpiredExternalPoolTasks(now);
         double used_ratio = segment_pool_.GetMemoryUsage().used_ratio();
         bool mem_freed = false;
         if (offload_async_) {

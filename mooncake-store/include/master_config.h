@@ -356,10 +356,6 @@ class MasterServiceSupervisorConfig {
     uint64_t offload_on_evict_stall_ms = 30000;
     uint64_t offload_on_evict_backoff_ms = 200;
     bool offload_ordered_buckets = false;
-    // External NVMe pool writeback on eviction. Defaults come from
-    // MOONCAKE_EXTERNAL_POOL_* environment variables; tests may override.
-    ExternalPoolConfig external_pool_config =
-        ExternalPoolConfig::FromEnvironment();
     bool promotion_on_hit = false;
     uint32_t promotion_admission_threshold = 2;
     uint32_t promotion_queue_limit = 50000;

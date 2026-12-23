@@ -12,19 +12,28 @@ namespace mooncake {
 // Configuration for the optional external NVMe pool integration.
 //
 // Master side (environment variables so the master binary needs no new flags):
-//   MOONCAKE_EXTERNAL_POOL_ENABLED=1   enable offload-on-evict writeback
-//   MOONCAKE_EXTERNAL_POOL_MAX_TASKS   tasks returned per heartbeat (default 16)
-//   MOONCAKE_EXTERNAL_POOL_QUEUE_LIMIT per-client pending task limit (default 4096)
-//   MOONCAKE_EXTERNAL_POOL_TASK_TIMEOUT_MS how long a queued/dispatched
-//                                      writeback may stay unreported before the
-//                                      master retries or releases it (default 30000)
+//   MOONCAKE_EXTERNAL_POOL_ENABLED=1   enable eager writeback: every object is
+//                                      queued at its PutEnd and delivered to
+//                                      its store client by the Ping heartbeat
+//   MOONCAKE_EXTERNAL_POOL_MAX_TASKS   tasks handed to one client per
+//                                      heartbeat, and the most it holds in
+//                                      flight (default 16)
+//   MOONCAKE_EXTERNAL_POOL_QUEUE_LIMIT per-client pending task limit (default
+//   4096) MOONCAKE_EXTERNAL_POOL_TASK_TIMEOUT_MS how long a queued or
+//   dispatched
+//                                      writeback may stay unreported before
+//                                      the master treats it as unreported: a
+//                                      first attempt keeps DRAM and schedules
+//                                      the one retry, the retry releases it
+//                                      (default 30000)
 //
 // Client side (environment variables):
 //   MOONCAKE_NVME_POOL_LIB             path of the plugin shared library
 //   MOONCAKE_NVME_POOL_PARAMS          plugin params JSON string
 //   MOONCAKE_NVME_POOL_PARAMS_FILE     path to a file holding the params JSON
 //   MOONCAKE_NVME_POOL_NAME            optional display name for logs
-//   MOONCAKE_NVME_POOL_HEARTBEAT_MS    heartbeat interval in ms (default 100)
+//   MOONCAKE_NVME_POOL_HEARTBEAT_MS    how often an idle writeback worker
+//                                      asks the master for tasks (default 100)
 //   MOONCAKE_EXTERNAL_POOL_STAGE_BUFFERS
 //       pinned device-readback staging slots preallocated per client at
 //       startup as one contiguous pinned slab (default 24; 0 disables

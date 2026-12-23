@@ -5,7 +5,9 @@
 //
 // - An object that already has a completed local-disk replica loses nothing,
 //   so its memory goes through the inner reclaimer as it is. One being
-//   removed does not count: once its removal is durable it is gone.
+//   removed does not count: once its removal is durable it is gone. An
+//   object whose eager writeback to the external NVMe pool landed is
+//   treated the same way.
 // - An object with an offload already in flight keeps its data through the
 //   replica that offload pinned, which no plan names while pinned, so its
 //   memory goes through the inner reclaimer too. Another offload would pin a

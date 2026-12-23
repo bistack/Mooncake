@@ -1,11 +1,10 @@
 #include <glog/logging.h>
 
-#include <algorithm>
 #include <chrono>
+#include <future>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -156,8 +155,20 @@ void Client::ExternalPoolWorkerLoop() {
         external_pool_backend_ ? external_pool_backend_->name() : "";
     LOG(INFO) << "External NVMe pool writeback worker started: backend="
               << name << ", client_id=" << client_id_;
-    // Tasks arrive on the existing Ping heartbeat response and are queued in
-    // external_pool_pending_tasks_. Results whose report RPC failed are
+    // Opt in only for backends supporting concurrent Put on one handle.
+    // One bounded batch at a time, independent of TE and foreground reads.
+    std::unique_ptr<ThreadPool> writers;
+    if (const char* raw = std::getenv("MOONCAKE_EXTERNAL_POOL_WRITERS")) {
+        char* end = nullptr;
+        const auto count = std::strtol(raw, &end, 10);
+        if (end != raw && *end == 0 && count > 1 && count <= 32) {
+            writers = std::make_unique<ThreadPool>(count);
+        }
+    }
+    LOG(INFO) << "External pool writers=" << (writers ? writers->size() : 1);
+    // Tasks arrive on the Ping heartbeat response, either pushed by
+    // RunStorageHeartbeatTick into external_pool_pending_tasks_ or pulled
+    // here once the worker runs out. Results whose report RPC failed are
     // retained (never discarded) and retried before more tasks are executed,
     // so the retained set stays bounded to one batch.
     std::vector<ExternalWritebackResult> unreported;
@@ -178,14 +189,24 @@ void Client::ExternalPoolWorkerLoop() {
         }
         bool processed = false;
         if (report_ready) {
-            std::vector<ExternalWritebackTask> tasks;
+            std::vector<ReceivedExternalWritebackTask> tasks;
             {
                 std::lock_guard<std::mutex> lock(external_pool_worker_mutex_);
                 tasks.swap(external_pool_pending_tasks_);
             }
+            // Out of tasks: ask the master at the writeback heartbeat's pace,
+            // so eager writeback follows the Put rate instead of the 1 s
+            // storage heartbeat.
+            if (tasks.empty()) {
+                const auto received_at = std::chrono::steady_clock::now();
+                for (auto& task : PullExternalWritebackTasks()) {
+                    tasks.push_back({std::move(task), received_at});
+                }
+            }
             if (!tasks.empty()) {
                 processed = true;
-                auto results = ExecuteExternalWritebackTasks(tasks);
+                auto results =
+                    ExecuteExternalWritebackTasks(tasks, writers.get());
                 if (!results.empty()) {
                     auto notified = master_client_.NotifyExternalPoolWriteback(
                         client_id_, results);
@@ -231,27 +252,54 @@ void Client::ExternalPoolWorkerLoop() {
               << name;
 }
 
+std::vector<ExternalWritebackTask> Client::PullExternalWritebackTasks() {
+    std::vector<ExternalWritebackTask> tasks;
+    // The same Ping heartbeat RunStorageHeartbeatTick issues, sent by the
+    // worker itself when idle; the response carries the tasks the master
+    // queues for this client. Reconnecting is left to the storage heartbeat.
+    auto ping = master_client_.Ping();
+    if (ping && ping->external_pool_writeback_tasks) {
+        tasks = std::move(*ping->external_pool_writeback_tasks);
+    }
+    return tasks;
+}
+
 std::vector<ExternalWritebackResult> Client::ExecuteExternalWritebackTasks(
-    const std::vector<ExternalWritebackTask>& tasks) {
-    std::vector<ExternalWritebackResult> results;
-    results.reserve(tasks.size());
-    for (const auto& task : tasks) {
+    const std::vector<ReceivedExternalWritebackTask>& tasks,
+    ThreadPool* writers) {
+    auto run = [this](const ReceivedExternalWritebackTask& entry) {
+        const auto& task = entry.task;
         ExternalWritebackResult result;
         result.tenant_id = task.tenant_id;
         result.key = task.key;
         result.token = task.token;
         result.success = false;
-        if (external_pool_backend_ == nullptr) {
-            result.error = "external pool backend not configured";
-            results.push_back(std::move(result));
-            continue;
+        // Past its deadline the master no longer pins the source, which may
+        // by now hold another object: never store from it.
+        if (task.timeout_ms != 0 &&
+            std::chrono::steady_clock::now() - entry.received_at >
+                std::chrono::milliseconds(task.timeout_ms)) {
+            result.error = "task expired before execution";
+            LOG(WARNING) << "External writeback skipped, task expired key="
+                         << task.key;
+            return result;
         }
         // Each store client mounts one DRAM segment; read the task's offset
         // from that segment.
         Segment segment;
         {
             std::lock_guard<std::mutex> lock(mounted_segments_mutex_);
+            if (mounted_segments_.size() != 1) {
+                result.error = "missing or ambiguous writeback segment";
+                return result;
+            }
             segment = mounted_segments_.begin()->second;
+            if (segment.name != task.segment_name || task.length == 0 ||
+                task.offset > segment.size ||
+                task.length > segment.size - task.offset) {
+                result.error = "invalid writeback segment or range";
+                return result;
+            }
         }
         void* address = reinterpret_cast<void*>(segment.base + task.offset);
         // The master pins the source replica until we report, so the DRAM
@@ -273,7 +321,33 @@ std::vector<ExternalWritebackResult> Client::ExecuteExternalWritebackTasks(
             LOG(WARNING) << "External writeback failed key=" << task.key
                          << ", error=" << result.error;
         }
-        results.push_back(std::move(result));
+        return result;
+    };
+    std::vector<ExternalWritebackResult> results;
+    results.reserve(tasks.size());
+    if (!writers || tasks.size() < 2) {
+        for (const auto& entry : tasks) results.push_back(run(entry));
+        return results;
+    }
+    // Preserve token order and wait for all writers before reporting completion
+    // to the master. A slow writer must not outlive its source pin.
+    std::vector<std::future<ExternalWritebackResult>> futures;
+    futures.reserve(tasks.size());
+    for (const auto& entry : tasks) {
+        auto job =
+            std::make_shared<std::packaged_task<ExternalWritebackResult()>>(
+                [run, entry] { return run(entry); });
+        futures.emplace_back(job->get_future());
+        writers->enqueue([job] { (*job)(); });
+    }
+    for (size_t i = 0; i < tasks.size(); ++i) {
+        try {
+            results.push_back(futures[i].get());
+        } catch (...) {
+            const auto& task = tasks[i].task;
+            results.push_back({task.tenant_id, task.key, task.token, false,
+                               "external writeback exception"});
+        }
     }
     return results;
 }

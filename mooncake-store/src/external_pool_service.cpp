@@ -10,27 +10,20 @@
 
 namespace mooncake {
 
-auto MasterService::ExternalPoolHeartbeat(const UUID& client_id,
-                                     bool enable_offloading)
+auto MasterService::ExternalPoolHeartbeat(const UUID& client_id)
     -> tl::expected<std::vector<ExternalWritebackTask>, ErrorCode> {
-    if (!external_pool_config_.enabled) {
-        return std::vector<ExternalWritebackTask>{};
-    }
     auto serving_guard = client_sessions_.TryAcquireServingSession(client_id);
     if (!serving_guard) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
-    if (enable_offloading) {
-        return external_pool_dispatcher_.TakePending(
-            client_id, external_pool_config_.max_tasks_per_heartbeat,
-            std::chrono::system_clock::now(),
-            std::chrono::milliseconds(external_pool_config_.task_timeout_ms));
-    }
-    // Offloading disabled: abort pending and in-flight tasks. A first attempt
-    // keeps DRAM and schedules the one retry; a retry releases its source.
-    AbortExternalPoolClientTasksLocked(client_id);
-    return std::vector<ExternalWritebackTask>{};
+    // One batch in flight per client: its worker stores one object at a
+    // time, so more would only wait there, past their deadline.
+    return external_pool_dispatcher_.TakePending(
+        client_id, external_pool_config_.max_tasks_per_heartbeat,
+        external_pool_config_.max_tasks_per_heartbeat,
+        std::chrono::system_clock::now(),
+        std::chrono::milliseconds(external_pool_config_.task_timeout_ms));
 }
 
 void MasterService::AbortExternalPoolClientTasksLocked(const UUID& client_id) {
@@ -100,64 +93,29 @@ size_t MasterService::ReleaseExternalPoolSourceLocked(
     return erased;
 }
 
-size_t MasterService::ReapExpiredExternalPoolTasks(
+void MasterService::ReapExpiredExternalPoolTasks(
     std::chrono::system_clock::time_point now) {
     if (!external_pool_config_.enabled) {
-        return 0;
+        return;
     }
     const auto expired = external_pool_dispatcher_.ReapExpired(now);
     if (expired.empty()) {
-        return 0;
+        return;
     }
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
-    size_t handled = 0;
-    for (const auto& entry : expired) {
-        const auto& expired_task = entry.task;
+    // Unreported past their deadline: the same rule as an aborted task.
+    for (const auto& task : expired) {
         const TenantId tenant_id = enable_multi_tenants_
-                                       ? TenantId(expired_task.tenant_id)
+                                       ? TenantId(task.tenant_id)
                                        : TenantId::Default();
-        const auto object_id = MakeObjectIdentity(expired_task.key, tenant_id);
-        MetadataAccessorRW accessor(this, object_id);
-        if (!accessor.Exists()) {
-            continue;
-        }
-        auto& state = accessor.GetState();
-        auto* task = state.offloading_task();
-        if (task == nullptr || task->token != expired_task.token) {
-            continue;
-        }
-        if (state.external_writeback_state() ==
-            route::ExternalWritebackState::kRetryActive) {
-            // Fallback: the retry was never reported within its deadline, so
-            // release the source replica and pin without waiting further.
-            const ReplicaID source_id = task->source_id;
-            const size_t erased = ReleaseExternalPoolSourceLocked(
-                accessor, object_id, source_id);
-            LOG(WARNING)
-                << "external_pool_writeback_retry_unreported_releasing_dram "
-                   "key="
-                << expired_task.key << ", token=" << expired_task.token
-                << ", dispatched=" << entry.dispatched
-                << ", erased_replicas=" << erased;
-        } else {
-            // First attempt went unreported: keep DRAM, release the pin and
-            // let the next eviction try once.
-            state.ClearOffloadingTask();
-            state.SetExternalWritebackState(
-                route::ExternalWritebackState::kRetryDue);
-            LOG(WARNING) << "external_pool_writeback_unreported key="
-                         << expired_task.key << ", token=" << expired_task.token
-                         << ", dispatched=" << entry.dispatched
-                         << ", retry_due=1";
-        }
-        ++handled;
+        AbortExternalPoolTask(MakeObjectIdentity(task.key, tenant_id),
+                              task.token);
     }
-    return handled;
 }
 
 tl::expected<uint64_t, ErrorCode> MasterService::PushExternalPoolWriteback(
     const ObjectIdentity& object_id, Replica& replica,
-    route::ObjectState& state, std::vector<UUID>* mirror_clients) {
+    route::ObjectState& state, std::vector<UUID>* mirror_clients, bool eager) {
     const auto segment_names = replica.get_segment_names();
     if (segment_names.size() != 1 || !segment_names.front()) {
         return tl::make_unexpected(ErrorCode::UNABLE_OFFLOADING);
@@ -186,7 +144,8 @@ tl::expected<uint64_t, ErrorCode> MasterService::PushExternalPoolWriteback(
     route::ExternalWritebackState next_state;
     switch (state.external_writeback_state()) {
         case route::ExternalWritebackState::kNone:
-            next_state = route::ExternalWritebackState::kFirstActive;
+            next_state = eager ? route::ExternalWritebackState::kEagerActive
+                               : route::ExternalWritebackState::kFirstActive;
             break;
         case route::ExternalWritebackState::kRetryDue:
             next_state = route::ExternalWritebackState::kRetryActive;
@@ -215,7 +174,6 @@ tl::expected<uint64_t, ErrorCode> MasterService::PushExternalPoolWriteback(
     ExternalWritebackTask task;
     task.tenant_id = object_id.tenant_id.value();
     task.key = object_id.user_key;
-    task.size = buffer.size_;
     task.segment_name = segment_name;
     task.offset = static_cast<uint64_t>(address - segment.base);
     task.length = buffer.size_;
@@ -226,9 +184,7 @@ tl::expected<uint64_t, ErrorCode> MasterService::PushExternalPoolWriteback(
         return tl::make_unexpected(ErrorCode::KEYS_ULTRA_LIMIT);
     }
     state.SetExternalWritebackState(next_state);
-    if (mirror_clients != nullptr) {
-        mirror_clients->push_back(region->client_id);
-    }
+    mirror_clients->push_back(region->client_id);
     return *token;
 }
 
@@ -301,6 +257,16 @@ auto MasterService::NotifyExternalPoolWriteback(
             LOG(WARNING) << "external_pool_writeback_failed client_id="
                          << client_id << ", key=" << result.key
                          << ", error=" << result.error << ", retry_due=1";
+            continue;
+        }
+        if (phase == route::ExternalWritebackState::kEagerActive) {
+            // Queued at PutEnd and landed: the DRAM replica stays as the fast
+            // tier. Eviction drops it later without another writeback.
+            state.ClearOffloadingTask();
+            state.SetExternalWritebackState(
+                route::ExternalWritebackState::kLanded);
+            LOG(INFO) << "external_pool_writeback_landed client_id="
+                      << client_id << ", key=" << result.key << ", kept_dram=1";
             continue;
         }
         const ReplicaID source_id = task->source_id;

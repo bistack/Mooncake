@@ -445,11 +445,20 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
 #endif
 
 #ifdef USE_UB
-        Transport* ub_transport =
-            multi_transports_->installTransport("ub", local_topology_);
-        if (!ub_transport) {
-            LOG(ERROR) << "Failed to install ub transport";
-            return -1;
+        // Only install the UB/URMA transport when explicitly requested.
+        // Unconditional installation breaks RDMA/TCP hosts on builds that
+        // happen to compile USE_UB: URMA device lookup fails and aborts
+        // auto-discovery before the RDMA transport is considered.
+        if (auto_discover_config_.protocol == "ub" ||
+            envFlagEnabled("MC_ENABLE_UB")) {
+            Transport* ub_transport =
+                multi_transports_->installTransport("ub", local_topology_);
+            if (!ub_transport) {
+                LOG(ERROR) << "Failed to install ub transport";
+                return -1;
+            }
+            LOG(INFO) << "Using UB transport";
+            return 0;
         }
 #endif
 

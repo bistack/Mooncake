@@ -162,8 +162,7 @@ class PinnedStagingPool {
     static constexpr size_t kPageHeaderBytes = 64;
 
     struct Buffer {
-        char* data = nullptr;   // payload start; header space at data - 64
-        size_t capacity = 0;
+        char* data = nullptr;  // payload start; header space at data - 64
         bool pinned = false;
         bool direct = false;    // true when backed by a registered slab slot
         size_t slot = 0;
@@ -172,7 +171,6 @@ class PinnedStagingPool {
         static Buffer FromPoolBuffer(PinnedBufferPool::Buffer buf) {
             Buffer out;
             out.data = buf.data;
-            out.capacity = buf.capacity;
             out.pinned = buf.pinned_host.addr != nullptr;
             out.fallback = std::move(buf);
             return out;
@@ -225,7 +223,6 @@ class PinnedStagingPool {
                 Buffer buf;
                 buf.data = static_cast<char*>(slab_.addr) + slot * stride_ +
                            kPageHeaderBytes;
-                buf.capacity = slot_bytes_;
                 buf.pinned = true;
                 buf.direct = true;
                 buf.slot = slot;
@@ -235,7 +232,6 @@ class PinnedStagingPool {
         Buffer buf;
         buf.fallback = PinnedBufferPool::Buffer::Pageable(size);
         buf.data = buf.fallback.data;
-        buf.capacity = buf.fallback.capacity;
         return buf;
     }
 

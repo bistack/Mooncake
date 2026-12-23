@@ -88,20 +88,13 @@ class QueryResult {
 };
 
 // Per-key metadata produced by the parallel two-layer query at the start of
-// a batch read (Master batch query vs external exists_batch).
+// a batch read (Master batch query vs external exists_batch): one entry per
+// requested key, in input order.
 struct ExternalPoolMergedKeyMeta {
     // Master metadata when the Master layer hit; absent otherwise.
     std::optional<QueryResult> master_query_result;
-    ExternalPoolLayerMeta master;
     ExternalPoolLayerMeta external;
     ExternalPoolReadDecision decision;
-};
-
-// Result of BatchQueryMerged(): one merged entry per requested key (same
-// order as the input keys) plus the concurrent metadata-phase timing.
-struct ExternalPoolMergedBatchMeta {
-    std::vector<ExternalPoolMergedKeyMeta> keys;
-    ExternalPoolMetaQueryTiming timing;
 };
 
 /**
@@ -243,8 +236,9 @@ class Client {
 
     // Start of the unified batch read path: issues the Master batch query and
     // one external exists_batch call concurrently, merges per key (DRAM hit
-    // preferred) and returns the merged metadata. No data is fetched here.
-    ExternalPoolMergedBatchMeta BatchQueryMerged(
+    // preferred) and returns one merged entry per key. No data is fetched
+    // here.
+    std::vector<ExternalPoolMergedKeyMeta> BatchQueryMerged(
         const std::vector<std::string>& object_keys);
 
     // Data phase after BatchQueryMerged(): keys resolved to DRAM are read with
@@ -255,7 +249,7 @@ class Client {
     // fallback get_batch without any additional metadata query.
     std::vector<tl::expected<void, ErrorCode>> BatchGetWithMergedMeta(
         const std::vector<std::string>& object_keys,
-        const ExternalPoolMergedBatchMeta& merged,
+        const std::vector<ExternalPoolMergedKeyMeta>& merged,
         std::unordered_map<std::string, std::vector<Slice>>& slices,
         bool group_by_target = false);
 
@@ -1366,8 +1360,21 @@ class Client {
     tl::expected<void, ErrorCode> InitExternalPool();
     void ExternalPoolWorkerLoop();
     void StopExternalPoolWorker();
+    // A writeback task as received, with when it arrived. The master pins the
+    // source only for the task's timeout_ms, so one that waited longer is
+    // reported failed instead of reading memory that may have been reused.
+    struct ReceivedExternalWritebackTask {
+        ExternalWritebackTask task;
+        std::chrono::steady_clock::time_point received_at;
+    };
+    // Asks the master for this client's writeback tasks through the same
+    // Ping heartbeat RunStorageHeartbeatTick uses. Called by the writeback
+    // worker when it runs out of tasks, so writeback follows the Put rate
+    // instead of the 1 s storage heartbeat.
+    std::vector<ExternalWritebackTask> PullExternalWritebackTasks();
     std::vector<ExternalWritebackResult> ExecuteExternalWritebackTasks(
-        const std::vector<ExternalWritebackTask>& tasks);
+        const std::vector<ReceivedExternalWritebackTask>& tasks,
+        ThreadPool* writers);
     // One external exists_batch call for the whole key list (duplicates are
     // collapsed to one batch entry and fanned back out). Returns one layer
     // outcome per input key.
@@ -1396,7 +1403,6 @@ class Client {
         bool group_by_target);
     std::vector<tl::expected<bool, ErrorCode>> BatchIsExistExternalPool(
         const std::vector<std::string>& keys);
-    tl::expected<bool, ErrorCode> IsExistExternalPool(const std::string& key);
     // True when MOONCAKE_NVME_POOL_LIB is set; gates the external-pool init
     // branch in Client::CreateWithError.
     bool ExternalPoolRequested() const;
@@ -1498,7 +1504,7 @@ class Client {
     std::thread external_pool_worker_;
     std::mutex external_pool_worker_mutex_;
     std::condition_variable external_pool_worker_cv_;
-    std::vector<ExternalWritebackTask> external_pool_pending_tasks_;
+    std::vector<ReceivedExternalWritebackTask> external_pool_pending_tasks_;
     std::atomic<uint64_t> external_pool_heartbeat_interval_ms_{100};
     // Parallel two-layer read/meta merge telemetry.
     std::atomic<uint64_t> external_pool_merge_keys_{0};

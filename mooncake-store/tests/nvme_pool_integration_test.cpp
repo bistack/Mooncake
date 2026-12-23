@@ -3,9 +3,10 @@
 // The test loads a real plugin shared library (built separately with Bazel
 // from the NVMe pool repository) through MOONCAKE_NVME_POOL_LIB, runs an
 // in-process master with MOONCAKE_EXTERNAL_POOL_ENABLED=1 and verifies:
-//   1. DRAM objects survive eviction through asynchronous writeback to the
-//      external pool; once the last DRAM replica is gone the master erases
-//      its metadata (the pool owns the object metadata).
+//   1. Every object is written back to the external pool at its PutEnd
+//      (eager writeback through the heartbeat) while its DRAM replica stays;
+//      once eviction drops the last DRAM replica the master erases its
+//      metadata (the pool owns the object metadata).
 //   2. IsExist/BatchIsExist merge both layers in parallel (per-key hit).
 //   3. Get/BatchGet fall back to the external pool when the DRAM layer misses.
 //   4. When both layers hold a key, a DRAM read is preferred.
@@ -256,9 +257,10 @@ TEST_F(ExternalPoolIntegrationTest, WritebackEvictionAndReadMerge) {
             << "put failed for key=" << key;
     }
 
-    // Wait until the background eviction thread has moved at least one key
-    // out of DRAM, written it back to the external pool and had the master
-    // erase its metadata.
+    // Wait until the background eviction thread has dropped at least one key
+    // from DRAM. The key was already written back to the external pool at
+    // its PutEnd; eviction of a landed object needs no second writeback, and
+    // the master erases its metadata.
     std::string evicted_key;
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(40);
@@ -346,20 +348,27 @@ TEST_F(ExternalPoolIntegrationTest, WritebackEvictionAndReadMerge) {
         ReadKey(reader_, evicted_key, kObjectSize);
     EXPECT_EQ(after_rewrite, updated);
 
-    // Fill the DRAM segment with fresh objects so the rewritten key is
-    // evicted again; its writeback must replace the old external pool value.
+    // Fill the DRAM segment without reading the rewritten key in between, so
+    // it ages past its read lease and behind the fillers only until the
+    // older objects are gone; then it is the eviction victim. Its eager
+    // writeback must have replaced the old external pool value.
+    constexpr int kFillersPerRound = 6;
     const auto rewrite_deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(40);
     bool rewritten_evicted = false;
     int filler = 0;
     while (std::chrono::steady_clock::now() < rewrite_deadline &&
            !rewritten_evicted) {
-        const std::string filler_key =
-            "external-pool-filler-" + std::to_string(filler++);
-        const std::string filler_payload =
-            MakePayload(kObjectSize, static_cast<uint8_t>(filler));
-        (void)PutWithRetry(writer_, filler_key, filler_payload, config,
-                           /*attempts=*/40);
+        // Sleep past the 50 ms read lease the check below grants.
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        for (int i = 0; i < kFillersPerRound; ++i) {
+            const std::string filler_key =
+                "external-pool-filler-" + std::to_string(filler++);
+            const std::string filler_payload =
+                MakePayload(kObjectSize, static_cast<uint8_t>(filler));
+            (void)PutWithRetry(writer_, filler_key, filler_payload, config,
+                               /*attempts=*/40);
+        }
         auto query = reader_.client->Query(evicted_key);
         if (!query.has_value() &&
             query.error() == ErrorCode::OBJECT_NOT_FOUND) {
@@ -369,11 +378,9 @@ TEST_F(ExternalPoolIntegrationTest, WritebackEvictionAndReadMerge) {
                     ReadKey(reader_, evicted_key, kObjectSize);
                 if (reread == updated) {
                     rewritten_evicted = true;
-                    break;
                 }
             }
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
     }
     EXPECT_TRUE(rewritten_evicted)
         << "rewritten key was not evicted/updated in the external pool";
@@ -613,7 +620,6 @@ class FakeExternalPoolBackend : public ExternalPoolBackend {
                 offset += slice.size;
             }
             (*results)[i].code = ErrorCode::OK;
-            (*results)[i].bytes_read = data.size();
         }
         return ExternalPoolStatus::Ok();
     }
@@ -1364,56 +1370,70 @@ TEST_F(RealClientExternalPoolReadTest,
     free(ext_buf);
 }
 
+// Master-side fixture for the external NVMe pool writeback lifecycle: one
+// serving client with a 16 MiB DRAM segment, the eviction thread stopped so
+// eviction runs only when a test asks, and the client's heartbeat and
+// reports issued by the test. Every PutEnd queues its object for eager
+// writeback.
+class ExternalPoolWritebackTest : public ::testing::Test {
+   protected:
+    using MasterServiceTestPeer = mooncake::test::MasterServiceTestPeer;
+    static constexpr size_t kObjectSize = 4096;
 
-// Master-side lifecycle test for the external NVMe pool writeback task: a
-// first attempt whose report never reaches the Master keeps DRAM and is
-// retried once on the next eviction; the retry releases the source DRAM
-// replica and pin whether its result is success or failure, and a retry that
-// is never reported is released by the fallback timeout reaper.
-TEST(ExternalPoolWritebackLifecycleTest,
-     UnreportedWritebackRetriesOnceThenReleasesDram) {
-    using mooncake::test::MasterServiceTestPeer;
-    MasterServiceConfig config;
-    config.external_pool_config.enabled = true;
-    config.external_pool_config.task_timeout_ms = 1000;
-    config.default_kv_lease_ttl = 0;
-    config.put_start_release_timeout_sec = 60;
-    auto service = std::make_unique<MasterService>(config);
-    MasterServiceTestPeer::StopEvictionForTesting(*service);
-    MasterServiceTestPeer peer(*service);
+    void StartService(size_t max_tasks_per_heartbeat = 16,
+                      size_t max_pending_tasks = 0) {
+        MasterServiceConfig config;
+        config.external_pool_config.enabled = true;
+        config.external_pool_config.task_timeout_ms = 1000;
+        config.external_pool_config.max_tasks_per_heartbeat =
+            max_tasks_per_heartbeat;
+        if (max_pending_tasks != 0) {
+            config.external_pool_config.max_pending_tasks = max_pending_tasks;
+        }
+        config.default_kv_lease_ttl = 0;
+        config.put_start_release_timeout_sec = 60;
+        service = std::make_unique<MasterService>(config);
+        MasterServiceTestPeer::StopEvictionForTesting(*service);
+        peer = std::make_unique<MasterServiceTestPeer>(*service);
+        client_id = generate_uuid();
+        Segment segment;
+        segment.id = generate_uuid();
+        segment.name = "external-pool-writeback-segment";
+        segment.base = 0x300000000ULL;
+        segment.size = 16 * 1024 * 1024;
+        segment.te_endpoint = segment.name;
+        ASSERT_TRUE(service->MountSegment(segment, client_id).has_value());
+    }
 
-    const UUID client_id = generate_uuid();
-    Segment segment;
-    segment.id = generate_uuid();
-    segment.name = "external-pool-retry-segment";
-    segment.base = 0x300000000ULL;
-    segment.size = 16 * 1024 * 1024;
-    segment.te_endpoint = segment.name;
-    ASSERT_TRUE(service->MountSegment(segment, client_id).has_value());
+    static ReplicateConfig SingleReplica() {
+        ReplicateConfig replica_config;
+        replica_config.replica_num = 1;
+        return replica_config;
+    }
 
-    ReplicateConfig replica_config;
-    replica_config.replica_num = 1;
-    constexpr size_t kObjectSize = 4096;
-    const auto put_object = [&](const std::string& key) {
+    void PutObject(const std::string& key) {
         auto start = service->PutStart(client_id, key, TenantId::Default(),
-                                       kObjectSize, replica_config);
+                                       kObjectSize, SingleReplica());
         ASSERT_TRUE(start.has_value()) << toString(start.error());
         auto end = service->PutEnd(client_id, key, TenantId::Default(),
                                    ReplicaType::MEMORY);
         ASSERT_TRUE(end.has_value()) << toString(end.error());
-    };
-    const auto object_identity = [](const std::string& key) {
+    }
+    static MasterServiceTestPeer::ObjectIdentity ObjectIdentityOf(
+        const std::string& key) {
         return MasterServiceTestPeer::ObjectIdentity{TenantId::Default(), key};
-    };
-    const auto object_valid = [&](const std::string& key) {
-        auto guard = MasterServiceTestPeer::ReadObject(*service,
-                                                       object_identity(key));
+    }
+    std::optional<route::ReadGuard> Hold(const std::string& key) const {
+        return MasterServiceTestPeer::ReadObject(*service,
+                                                 ObjectIdentityOf(key));
+    }
+    bool ObjectValid(const std::string& key) {
+        auto guard = Hold(key);
         return guard.has_value() && guard->metadata().IsValid();
-    };
-    const auto memory_replicas = [&](const std::string& key) {
+    }
+    size_t MemoryReplicas(const std::string& key) {
         size_t count = 0;
-        auto guard = MasterServiceTestPeer::ReadObject(*service,
-                                                       object_identity(key));
+        auto guard = Hold(key);
         if (guard.has_value()) {
             for (const auto& replica : guard->metadata().GetAllReplicas()) {
                 if (replica.is_memory_replica()) {
@@ -1422,10 +1442,11 @@ TEST(ExternalPoolWritebackLifecycleTest,
             }
         }
         return count;
-    };
-    const auto memory_replica_refcnt = [&](const std::string& key) -> int {
-        auto guard = MasterServiceTestPeer::ReadObject(*service,
-                                                       object_identity(key));
+    }
+    // refcnt of the memory replica: 1 while a writeback pins it, 0 once
+    // landed, -1 when there is none.
+    int MemoryReplicaRefcnt(const std::string& key) {
+        auto guard = Hold(key);
         if (!guard.has_value()) {
             return -1;
         }
@@ -1435,160 +1456,400 @@ TEST(ExternalPoolWritebackLifecycleTest,
             }
         }
         return -1;
-    };
-    const auto offloading_task_present = [&](const std::string& key) {
-        auto guard = MasterServiceTestPeer::ReadObject(*service,
-                                                       object_identity(key));
+    }
+    bool OffloadingTaskPresent(const std::string& key) {
+        auto guard = Hold(key);
         return guard.has_value() && guard->state().offloading_task() != nullptr;
-    };
-    const auto writeback_state = [&](const std::string& key) {
-        auto guard = MasterServiceTestPeer::ReadObject(*service,
-                                                       object_identity(key));
+    }
+    route::ExternalWritebackState WritebackState(const std::string& key) {
+        auto guard = Hold(key);
         if (!guard.has_value()) {
             return route::ExternalWritebackState::kNone;
         }
         return guard->state().external_writeback_state();
-    };
-    const auto evict = [&]() {
-        peer.RunBatchEvictForTesting(1.0, 1.0);
-    };
-    const auto heartbeat = [&]() {
-        auto result = service->ExternalPoolHeartbeat(client_id, true);
+    }
+
+    size_t Pending() const {
+        return peer->ExternalPoolPendingTasksForTesting(client_id);
+    }
+    size_t InFlight() const {
+        return peer->ExternalPoolInFlightTasksForTesting(client_id);
+    }
+    void Evict() { peer->RunBatchEvictForTesting(1.0, 1.0); }
+    // Past task_timeout_ms (1000 in this fixture).
+    void ReapPastDeadline() {
+        peer->ReapExpiredExternalPoolTasksForTesting(
+            std::chrono::system_clock::now() + std::chrono::seconds(2));
+    }
+    std::vector<ExternalWritebackTask> Heartbeat() {
+        auto result = service->ExternalPoolHeartbeat(client_id);
         EXPECT_TRUE(result.has_value());
         if (!result) {
             return std::vector<ExternalWritebackTask>{};
         }
         return std::move(*result);
-    };
-    const auto notify = [&](const std::string& key, uint64_t token,
-                            bool success, const std::string& error) {
+    }
+    static ExternalWritebackResult ResultFor(const ExternalWritebackTask& task,
+                                             bool success,
+                                             const std::string& error) {
         ExternalWritebackResult result;
         result.tenant_id = TenantId::Default().value();
-        result.key = key;
-        result.token = token;
+        result.key = task.key;
+        result.token = task.token;
         result.success = success;
         result.error = error;
-        auto notified =
-            service->NotifyExternalPoolWriteback(client_id, {result});
+        return result;
+    }
+    void Notify(const ExternalWritebackTask& task, bool success,
+                const std::string& error) {
+        auto notified = service->NotifyExternalPoolWriteback(
+            client_id, {ResultFor(task, success, error)});
         EXPECT_TRUE(notified.has_value());
-    };
+    }
+
+    std::unique_ptr<MasterService> service;
+    std::unique_ptr<MasterServiceTestPeer> peer;
+    UUID client_id;
+};
+
+// A first attempt whose report never reaches the Master keeps DRAM and is
+// retried once on the next eviction; the retry releases the source DRAM
+// replica and pin whether its result is success or failure, and a retry that
+// is never reported is released by the fallback timeout reaper.
+TEST_F(ExternalPoolWritebackTest, UnreportedWritebackRetriesOnceThenReleases) {
+    StartService();
 
     // --- Key A: first report lost -> retry result failure -> DRAM released.
     const std::string key_a = "wb-retry-failed-release";
-    put_object(key_a);
-    evict();
-    EXPECT_EQ(peer.ExternalPoolPendingTasksForTesting(client_id), 1u);
-    EXPECT_EQ(peer.ExternalPoolInFlightTasksForTesting(client_id), 0u);
-    EXPECT_TRUE(offloading_task_present(key_a));
-    EXPECT_EQ(memory_replicas(key_a), 1u);
-    EXPECT_EQ(memory_replica_refcnt(key_a), 1);
-    EXPECT_EQ(writeback_state(key_a),
-              route::ExternalWritebackState::kFirstActive);
+    PutObject(key_a);
+    Evict();
+    EXPECT_EQ(Pending(), 1u);
+    EXPECT_EQ(InFlight(), 0u);
+    EXPECT_TRUE(OffloadingTaskPresent(key_a));
+    EXPECT_EQ(MemoryReplicas(key_a), 1u);
+    EXPECT_EQ(MemoryReplicaRefcnt(key_a), 1);
+    EXPECT_EQ(WritebackState(key_a),
+              route::ExternalWritebackState::kEagerActive);
 
-    auto tasks = heartbeat();
+    auto tasks = Heartbeat();
     ASSERT_EQ(tasks.size(), 1u);
     ASSERT_EQ(tasks[0].key, key_a);
     EXPECT_EQ(tasks[0].length, kObjectSize);
     const uint64_t first_token = tasks[0].token;
-    EXPECT_EQ(peer.ExternalPoolPendingTasksForTesting(client_id), 0u);
-    EXPECT_EQ(peer.ExternalPoolInFlightTasksForTesting(client_id), 1u);
+    EXPECT_EQ(Pending(), 0u);
+    EXPECT_EQ(InFlight(), 1u);
 
     // The report never reaches the Master: after the deadline the source pin
     // is released, DRAM stays, and one retry is scheduled.
-    peer.ReapExpiredExternalPoolTasksForTesting(
-        std::chrono::system_clock::now() + std::chrono::seconds(2));
-    EXPECT_EQ(peer.ExternalPoolInFlightTasksForTesting(client_id), 0u);
-    EXPECT_TRUE(object_valid(key_a));
-    EXPECT_EQ(memory_replicas(key_a), 1u);
-    EXPECT_EQ(memory_replica_refcnt(key_a), 0);
-    EXPECT_FALSE(offloading_task_present(key_a));
-    EXPECT_EQ(writeback_state(key_a),
-              route::ExternalWritebackState::kRetryDue);
+    ReapPastDeadline();
+    EXPECT_EQ(InFlight(), 0u);
+    EXPECT_TRUE(ObjectValid(key_a));
+    EXPECT_EQ(MemoryReplicas(key_a), 1u);
+    EXPECT_EQ(MemoryReplicaRefcnt(key_a), 0);
+    EXPECT_FALSE(OffloadingTaskPresent(key_a));
+    EXPECT_EQ(WritebackState(key_a), route::ExternalWritebackState::kRetryDue);
 
     // The next eviction performs exactly one retry (no duplicate writeback
     // while the retry task is still pending/dispatched).
-    evict();
-    EXPECT_EQ(peer.ExternalPoolPendingTasksForTesting(client_id), 1u);
-    EXPECT_EQ(peer.ExternalPoolInFlightTasksForTesting(client_id), 0u);
-    EXPECT_TRUE(offloading_task_present(key_a));
-    EXPECT_EQ(writeback_state(key_a),
+    Evict();
+    EXPECT_EQ(Pending(), 1u);
+    EXPECT_EQ(InFlight(), 0u);
+    EXPECT_TRUE(OffloadingTaskPresent(key_a));
+    EXPECT_EQ(WritebackState(key_a),
               route::ExternalWritebackState::kRetryActive);
-    evict();
-    EXPECT_EQ(peer.ExternalPoolPendingTasksForTesting(client_id), 1u);
-    tasks = heartbeat();
+    Evict();
+    EXPECT_EQ(Pending(), 1u);
+    tasks = Heartbeat();
     ASSERT_EQ(tasks.size(), 1u);
     ASSERT_EQ(tasks[0].key, key_a);
     const uint64_t retry_token = tasks[0].token;
     EXPECT_NE(retry_token, first_token);
-    EXPECT_EQ(peer.ExternalPoolInFlightTasksForTesting(client_id), 1u);
+    EXPECT_EQ(InFlight(), 1u);
 
     // Retry failed: Master still releases the source DRAM replica and pin.
-    notify(key_a, retry_token, false, "injected retry writeback failure");
-    EXPECT_EQ(peer.ExternalPoolPendingTasksForTesting(client_id), 0u);
-    EXPECT_EQ(peer.ExternalPoolInFlightTasksForTesting(client_id), 0u);
-    EXPECT_FALSE(object_valid(key_a));
-    EXPECT_EQ(memory_replicas(key_a), 0u);
+    Notify(tasks[0], false, "injected retry writeback failure");
+    EXPECT_EQ(Pending(), 0u);
+    EXPECT_EQ(InFlight(), 0u);
+    EXPECT_FALSE(ObjectValid(key_a));
+    EXPECT_EQ(MemoryReplicas(key_a), 0u);
     // A duplicate result is harmless and no further writeback is queued.
-    notify(key_a, retry_token, false, "duplicate report");
-    evict();
-    EXPECT_EQ(peer.ExternalPoolPendingTasksForTesting(client_id), 0u);
-    EXPECT_TRUE(heartbeat().empty());
+    Notify(tasks[0], false, "duplicate report");
+    Evict();
+    EXPECT_EQ(Pending(), 0u);
+    EXPECT_TRUE(Heartbeat().empty());
 
     // --- Key B: retry also never reported -> timeout fallback releases DRAM.
     const std::string key_b = "wb-retry-lost-release";
-    put_object(key_b);
-    evict();
-    tasks = heartbeat();
+    PutObject(key_b);
+    Evict();
+    tasks = Heartbeat();
     ASSERT_EQ(tasks.size(), 1u);
     ASSERT_EQ(tasks[0].key, key_b);
-    peer.ReapExpiredExternalPoolTasksForTesting(
-        std::chrono::system_clock::now() + std::chrono::seconds(2));
-    EXPECT_TRUE(object_valid(key_b));
-    EXPECT_EQ(memory_replicas(key_b), 1u);
-    EXPECT_EQ(writeback_state(key_b),
-              route::ExternalWritebackState::kRetryDue);
-    evict();
-    EXPECT_EQ(peer.ExternalPoolPendingTasksForTesting(client_id), 1u);
-    tasks = heartbeat();
+    ReapPastDeadline();
+    EXPECT_TRUE(ObjectValid(key_b));
+    EXPECT_EQ(MemoryReplicas(key_b), 1u);
+    EXPECT_EQ(WritebackState(key_b), route::ExternalWritebackState::kRetryDue);
+    Evict();
+    EXPECT_EQ(Pending(), 1u);
+    tasks = Heartbeat();
     ASSERT_EQ(tasks.size(), 1u);
     ASSERT_EQ(tasks[0].key, key_b);
-    EXPECT_EQ(writeback_state(key_b),
+    EXPECT_EQ(WritebackState(key_b),
               route::ExternalWritebackState::kRetryActive);
-    peer.ReapExpiredExternalPoolTasksForTesting(
-        std::chrono::system_clock::now() + std::chrono::seconds(2));
-    EXPECT_FALSE(object_valid(key_b));
-    EXPECT_EQ(memory_replicas(key_b), 0u);
-    EXPECT_EQ(peer.ExternalPoolPendingTasksForTesting(client_id), 0u);
-    EXPECT_EQ(peer.ExternalPoolInFlightTasksForTesting(client_id), 0u);
-    evict();
-    EXPECT_EQ(peer.ExternalPoolPendingTasksForTesting(client_id), 0u);
-    EXPECT_TRUE(heartbeat().empty());
+    ReapPastDeadline();
+    EXPECT_FALSE(ObjectValid(key_b));
+    EXPECT_EQ(MemoryReplicas(key_b), 0u);
+    EXPECT_EQ(Pending(), 0u);
+    EXPECT_EQ(InFlight(), 0u);
+    Evict();
+    EXPECT_EQ(Pending(), 0u);
+    EXPECT_TRUE(Heartbeat().empty());
 
     // --- Key C: first attempt reports failure -> DRAM kept; the retry
     // succeeds -> DRAM released.
     const std::string key_c = "wb-first-fail-retry-success";
-    put_object(key_c);
-    evict();
-    tasks = heartbeat();
+    PutObject(key_c);
+    Evict();
+    tasks = Heartbeat();
     ASSERT_EQ(tasks.size(), 1u);
     ASSERT_EQ(tasks[0].key, key_c);
-    notify(key_c, tasks[0].token, false, "injected first attempt failure");
-    EXPECT_TRUE(object_valid(key_c));
-    EXPECT_EQ(memory_replicas(key_c), 1u);
-    EXPECT_FALSE(offloading_task_present(key_c));
-    EXPECT_EQ(writeback_state(key_c),
-              route::ExternalWritebackState::kRetryDue);
-    evict();
-    tasks = heartbeat();
+    Notify(tasks[0], false, "injected first attempt failure");
+    EXPECT_TRUE(ObjectValid(key_c));
+    EXPECT_EQ(MemoryReplicas(key_c), 1u);
+    EXPECT_FALSE(OffloadingTaskPresent(key_c));
+    EXPECT_EQ(WritebackState(key_c), route::ExternalWritebackState::kRetryDue);
+    Evict();
+    tasks = Heartbeat();
     ASSERT_EQ(tasks.size(), 1u);
     ASSERT_EQ(tasks[0].key, key_c);
-    EXPECT_EQ(writeback_state(key_c),
+    EXPECT_EQ(WritebackState(key_c),
               route::ExternalWritebackState::kRetryActive);
-    notify(key_c, tasks[0].token, true, "");
-    EXPECT_FALSE(object_valid(key_c));
-    EXPECT_EQ(memory_replicas(key_c), 0u);
-    EXPECT_EQ(peer.ExternalPoolPendingTasksForTesting(client_id), 0u);
-    EXPECT_EQ(peer.ExternalPoolInFlightTasksForTesting(client_id), 0u);
+    Notify(tasks[0], true, "");
+    EXPECT_FALSE(ObjectValid(key_c));
+    EXPECT_EQ(MemoryReplicas(key_c), 0u);
+    EXPECT_EQ(Pending(), 0u);
+    EXPECT_EQ(InFlight(), 0u);
+}
+
+// Eager writeback: PutEnd alone queues the task (no eviction or watermark
+// involved); the existing Ping heartbeat hands it to the owning client; on
+// success the DRAM replica stays as the fast tier, and eviction later drops
+// it without queuing another writeback.
+TEST_F(ExternalPoolWritebackTest, EagerWritebackLandsAndKeepsDram) {
+    StartService();
+    const std::string key = "wb-eager-landed";
+
+    PutObject(key);
+    // The eviction thread is stopped: PutEnd alone queued the writeback.
+    EXPECT_EQ(Pending(), 1u);
+    EXPECT_EQ(InFlight(), 0u);
+    EXPECT_TRUE(OffloadingTaskPresent(key));
+    EXPECT_EQ(WritebackState(key), route::ExternalWritebackState::kEagerActive);
+    EXPECT_TRUE(ObjectValid(key));
+    EXPECT_EQ(MemoryReplicas(key), 1u);
+    EXPECT_EQ(MemoryReplicaRefcnt(key), 1);
+
+    // The pinned source cannot be evicted while the writeback is in flight.
+    Evict();
+    EXPECT_EQ(MemoryReplicas(key), 1u);
+    EXPECT_EQ(Pending(), 1u);
+
+    auto tasks = Heartbeat();
+    ASSERT_EQ(tasks.size(), 1u);
+    EXPECT_EQ(tasks[0].key, key);
+    EXPECT_EQ(tasks[0].length, kObjectSize);
+    EXPECT_EQ(tasks[0].timeout_ms, 1000u);
+    EXPECT_EQ(Pending(), 0u);
+    EXPECT_EQ(InFlight(), 1u);
+
+    Notify(tasks[0], true, "");
+    EXPECT_EQ(InFlight(), 0u);
+    // Landed: DRAM kept and unpinned, no task, no longer queued.
+    EXPECT_TRUE(ObjectValid(key));
+    EXPECT_EQ(MemoryReplicas(key), 1u);
+    EXPECT_EQ(MemoryReplicaRefcnt(key), 0);
+    EXPECT_FALSE(OffloadingTaskPresent(key));
+    EXPECT_EQ(WritebackState(key), route::ExternalWritebackState::kLanded);
+    EXPECT_EQ(Pending(), 0u);
+
+    // A duplicate report is harmless.
+    Notify(tasks[0], true, "");
+    EXPECT_EQ(WritebackState(key), route::ExternalWritebackState::kLanded);
+
+    // Eviction now drops the DRAM replica without another writeback.
+    Evict();
+    EXPECT_FALSE(ObjectValid(key));
+    EXPECT_EQ(MemoryReplicas(key), 0u);
+    EXPECT_EQ(Pending(), 0u);
+    EXPECT_TRUE(Heartbeat().empty());
+}
+
+// A first eager attempt that fails or goes unreported keeps DRAM and gets
+// the single retry from the next eviction; the retry's success releases the
+// source, as for any eviction-driven writeback.
+TEST_F(ExternalPoolWritebackTest, EagerWritebackFailureRetriesOnceOnEviction) {
+    StartService();
+
+    // --- Reported failure.
+    const std::string key_a = "wb-eager-fail";
+    PutObject(key_a);
+    auto tasks = Heartbeat();
+    ASSERT_EQ(tasks.size(), 1u);
+    Notify(tasks[0], false, "injected first attempt failure");
+    EXPECT_TRUE(ObjectValid(key_a));
+    EXPECT_EQ(MemoryReplicas(key_a), 1u);
+    EXPECT_EQ(MemoryReplicaRefcnt(key_a), 0);
+    EXPECT_FALSE(OffloadingTaskPresent(key_a));
+    EXPECT_EQ(WritebackState(key_a), route::ExternalWritebackState::kRetryDue);
+    // Nothing is re-queued before an eviction asks for it.
+    EXPECT_EQ(Pending(), 0u);
+    Evict();
+    EXPECT_EQ(Pending(), 1u);
+    EXPECT_EQ(WritebackState(key_a),
+              route::ExternalWritebackState::kRetryActive);
+    tasks = Heartbeat();
+    ASSERT_EQ(tasks.size(), 1u);
+    Notify(tasks[0], true, "");
+    EXPECT_FALSE(ObjectValid(key_a));
+    EXPECT_EQ(MemoryReplicas(key_a), 0u);
+
+    // --- Unreported, then the retry also fails.
+    const std::string key_b = "wb-eager-unreported";
+    PutObject(key_b);
+    tasks = Heartbeat();
+    ASSERT_EQ(tasks.size(), 1u);
+    ReapPastDeadline();
+    EXPECT_EQ(InFlight(), 0u);
+    EXPECT_TRUE(ObjectValid(key_b));
+    EXPECT_EQ(MemoryReplicas(key_b), 1u);
+    EXPECT_EQ(WritebackState(key_b), route::ExternalWritebackState::kRetryDue);
+    Evict();
+    tasks = Heartbeat();
+    ASSERT_EQ(tasks.size(), 1u);
+    Notify(tasks[0], false, "injected retry failure");
+    EXPECT_FALSE(ObjectValid(key_b));
+    EXPECT_EQ(Pending(), 0u);
+    EXPECT_EQ(InFlight(), 0u);
+}
+
+// An object PutEnd could not queue (the client's pending queue was full)
+// keeps its DRAM replica untouched; eviction then queues it, and that
+// writeback's success releases the source because eviction asked for it.
+TEST_F(ExternalPoolWritebackTest, EvictionQueuesWhatPutEndCouldNot) {
+    StartService(/*max_tasks_per_heartbeat=*/16,
+                 /*max_pending_tasks=*/1);
+
+    const std::string key_a = "wb-evict-fallback-a";
+    const std::string key_b = "wb-evict-fallback-b";
+    PutObject(key_a);
+    PutObject(key_b);
+    EXPECT_EQ(Pending(), 1u);
+    EXPECT_EQ(WritebackState(key_a),
+              route::ExternalWritebackState::kEagerActive);
+    EXPECT_EQ(WritebackState(key_b), route::ExternalWritebackState::kNone);
+    EXPECT_FALSE(OffloadingTaskPresent(key_b));
+    EXPECT_EQ(MemoryReplicaRefcnt(key_b), 0);
+
+    // key_a's task moves in flight; eviction then queues key_b itself.
+    auto key_a_tasks = Heartbeat();
+    ASSERT_EQ(key_a_tasks.size(), 1u);
+    EXPECT_EQ(key_a_tasks[0].key, key_a);
+    Evict();
+    EXPECT_EQ(Pending(), 1u);
+    EXPECT_EQ(WritebackState(key_b),
+              route::ExternalWritebackState::kFirstActive);
+    EXPECT_TRUE(OffloadingTaskPresent(key_b));
+    EXPECT_EQ(MemoryReplicas(key_b), 1u);
+
+    auto key_b_tasks = Heartbeat();
+    ASSERT_EQ(key_b_tasks.size(), 1u);
+    EXPECT_EQ(key_b_tasks[0].key, key_b);
+    Notify(key_b_tasks[0], true, "");
+    EXPECT_FALSE(ObjectValid(key_b));
+    EXPECT_EQ(MemoryReplicas(key_b), 0u);
+    EXPECT_EQ(Pending(), 0u);
+
+    // key_a was queued at PutEnd: its success keeps its DRAM replica.
+    EXPECT_EQ(InFlight(), 1u);
+    Notify(key_a_tasks[0], true, "");
+    EXPECT_EQ(InFlight(), 0u);
+    EXPECT_EQ(WritebackState(key_a), route::ExternalWritebackState::kLanded);
+    EXPECT_EQ(MemoryReplicas(key_a), 1u);
+}
+
+// Upsert takes a landed key over for new contents: what the external pool
+// holds of it no longer counts, so the publication at UpsertEnd queues a
+// fresh eager writeback.
+TEST_F(ExternalPoolWritebackTest, UpsertAfterLandedWritebackQueuesAgain) {
+    StartService();
+    const std::string key = "wb-eager-upsert";
+    PutObject(key);
+    auto tasks = Heartbeat();
+    ASSERT_EQ(tasks.size(), 1u);
+    Notify(tasks[0], true, "");
+    ASSERT_EQ(WritebackState(key), route::ExternalWritebackState::kLanded);
+
+    auto start = service->UpsertStart(client_id, key, TenantId::Default(),
+                                      kObjectSize, SingleReplica());
+    ASSERT_TRUE(start.has_value()) << toString(start.error());
+    // New contents are being written: nothing is queued until they publish.
+    EXPECT_NE(WritebackState(key), route::ExternalWritebackState::kLanded);
+    EXPECT_EQ(Pending(), 0u);
+    auto end = service->UpsertEnd(client_id, key, TenantId::Default(),
+                                  ReplicaType::MEMORY);
+    ASSERT_TRUE(end.has_value()) << toString(end.error());
+    EXPECT_EQ(Pending(), 1u);
+    EXPECT_EQ(WritebackState(key), route::ExternalWritebackState::kEagerActive);
+    EXPECT_TRUE(OffloadingTaskPresent(key));
+    EXPECT_EQ(MemoryReplicas(key), 1u);
+}
+
+// One batch in flight per client: the heartbeat hands out nothing more until
+// tasks are reported, and the task tells the client how long its source
+// stays pinned.
+TEST_F(ExternalPoolWritebackTest, HeartbeatKeepsOneBatchInFlight) {
+    StartService(/*max_tasks_per_heartbeat=*/2);
+    for (int i = 0; i < 5; ++i) {
+        PutObject("wb-batch-" + std::to_string(i));
+    }
+    EXPECT_EQ(Pending(), 5u);
+
+    auto first = Heartbeat();
+    ASSERT_EQ(first.size(), 2u);
+    EXPECT_EQ(Pending(), 3u);
+    EXPECT_EQ(InFlight(), 2u);
+    for (const auto& task : first) {
+        EXPECT_EQ(task.timeout_ms, 1000u);
+    }
+    // Still two in flight: nothing more until one is reported.
+    EXPECT_TRUE(Heartbeat().empty());
+
+    Notify(first[0], true, "");
+    const std::string landed_key = first[0].key;
+    EXPECT_EQ(InFlight(), 1u);
+    auto second = Heartbeat();
+    ASSERT_EQ(second.size(), 1u);
+    EXPECT_EQ(Pending(), 2u);
+    EXPECT_EQ(InFlight(), 2u);
+    EXPECT_NE(second[0].token, first[0].token);
+    EXPECT_NE(second[0].token, first[1].token);
+
+    // Client offboarding aborts the rest: first attempts keep DRAM and mark
+    // the single retry due.
+    peer->AbortExternalPoolClientTasksForTesting(client_id);
+    EXPECT_EQ(Pending(), 0u);
+    EXPECT_EQ(InFlight(), 0u);
+    for (int i = 0; i < 5; ++i) {
+        const std::string key = "wb-batch-" + std::to_string(i);
+        EXPECT_TRUE(ObjectValid(key)) << key;
+        EXPECT_EQ(MemoryReplicas(key), 1u) << key;
+        EXPECT_EQ(MemoryReplicaRefcnt(key), 0) << key;
+        // The landed one stays landed; the other four are retry candidates.
+        const auto expected = key == landed_key
+                                  ? route::ExternalWritebackState::kLanded
+                                  : route::ExternalWritebackState::kRetryDue;
+        EXPECT_EQ(WritebackState(key), expected) << key;
+    }
 }
 
 }  // namespace

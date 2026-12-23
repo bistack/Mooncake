@@ -393,6 +393,11 @@ class MasterServiceTestPeer {
         std::chrono::system_clock::time_point now) {
         service_.ReapExpiredExternalPoolTasks(now);
     }
+    // What client offboarding does to its external writeback tasks.
+    void AbortExternalPoolClientTasksForTesting(const UUID& client_id) {
+        std::shared_lock lock(service_.master_state_mutex_);
+        service_.AbortExternalPoolClientTasksLocked(client_id);
+    }
     size_t ExternalPoolPendingTasksForTesting(const UUID& client_id) const {
         return service_.external_pool_dispatcher_.PendingFor(client_id);
     }

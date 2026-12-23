@@ -853,8 +853,14 @@ int Topology::discover(const std::vector<std::string> &filter,
 #endif
 #ifdef USE_UB
     auto ub_all_hca = listUBDevices(filter);
-    for (auto &ent : discoverCpuTopology(ub_all_hca)) {
-        matrix_[ent.name] = ent;
+    // Only merge UB topology entries when UB devices are actually present.
+    // discoverCpuTopology() emits cpu:N entries even for an empty device list;
+    // merging those would overwrite the IB-derived cpu:N entries with empty
+    // preferred/avail HCA lists and leave resolve() with zero HCAs.
+    if (!ub_all_hca.empty()) {
+        for (auto &ent : discoverCpuTopology(ub_all_hca)) {
+            matrix_[ent.name] = ent;
+        }
     }
 #endif
     return resolve();

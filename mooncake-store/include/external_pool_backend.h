@@ -25,7 +25,6 @@ struct ExternalPoolStatus {
 // Per-item outcome of one batch external pool read.
 struct ExternalPoolGetResult {
     ErrorCode code = ErrorCode::OK;  // OK, OBJECT_NOT_FOUND, or a layer error
-    uint64_t bytes_read = 0;
 };
 
 // Backend-neutral interface Mooncake uses to talk to an external NVMe pool.
@@ -62,7 +61,8 @@ class ExternalPoolBackend {
 // Loads a plugin shared library through the C ABI in nvme_pool_plugin.h
 // (dlopen + dlsym(MOONCAKE_NVME_POOL_ENTRY_SYMBOL)). Returns nullptr and sets
 // *error on any failure: missing file, missing symbol, incomplete API table,
-// or a failing open(). The returned backend owns the library handle.
+// or a failing open(). The plugin library stays mapped for the process
+// lifetime.
 std::shared_ptr<ExternalPoolBackend> CreateDynamicExternalPoolBackend(
     const ExternalPoolConfig& config, std::string* error);
 

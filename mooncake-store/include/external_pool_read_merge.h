@@ -2,7 +2,8 @@
 
 // Metadata-layer merge for the Mooncake <-> external NVMe pool read path.
 //
-// Every read entry point queries both metadata layers concurrently:
+// A read entry point that merges both layers (BatchQueryMerged) queries them
+// concurrently:
 //   * Master metadata (batch query for the whole read)
 //   * External NVMe pool metadata (one batch exists call for the whole read)
 // and merges the per-key outcomes before fetching data from the selected

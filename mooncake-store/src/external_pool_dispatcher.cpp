@@ -19,13 +19,13 @@ std::optional<uint64_t> ExternalPoolTaskDispatcher::Enqueue(
     }
     task.token = token;
     queue.pending.push_back(
-        PendingEntry{.task = std::move(task), .deadline = now + timeout});
+        Entry{.task = std::move(task), .deadline = now + timeout});
     return token;
 }
 
 std::vector<ExternalWritebackTask> ExternalPoolTaskDispatcher::TakePending(
-    const UUID& client_id, size_t max_tasks, Clock::time_point now,
-    std::chrono::milliseconds timeout) {
+    const UUID& client_id, size_t max_tasks, size_t max_in_flight,
+    Clock::time_point now, std::chrono::milliseconds timeout) {
     std::vector<ExternalWritebackTask> tasks;
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = queues_.find(client_id);
@@ -33,14 +33,18 @@ std::vector<ExternalWritebackTask> ExternalPoolTaskDispatcher::TakePending(
         return tasks;
     }
     auto& queue = it->second;
-    const size_t count = std::min(max_tasks, queue.pending.size());
+    const size_t room = queue.in_flight.size() < max_in_flight
+                            ? max_in_flight - queue.in_flight.size()
+                            : 0;
+    const size_t count = std::min({max_tasks, room, queue.pending.size()});
     tasks.reserve(count);
     for (size_t i = 0; i < count; ++i) {
         ExternalWritebackTask task = std::move(queue.pending.front().task);
         queue.pending.pop_front();
-        queue.in_flight.emplace(
-            task.token,
-            InFlightEntry{.task = task, .deadline = now + timeout});
+        // Tells the client how long the source stays pinned for this task.
+        task.timeout_ms = static_cast<uint64_t>(timeout.count());
+        queue.in_flight.emplace(task.token,
+                                Entry{.task = task, .deadline = now + timeout});
         tasks.push_back(std::move(task));
     }
     if (queue.empty()) {
@@ -49,18 +53,17 @@ std::vector<ExternalWritebackTask> ExternalPoolTaskDispatcher::TakePending(
     return tasks;
 }
 
-bool ExternalPoolTaskDispatcher::Acknowledge(const UUID& client_id,
+void ExternalPoolTaskDispatcher::Acknowledge(const UUID& client_id,
                                              uint64_t token) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = queues_.find(client_id);
     if (it == queues_.end()) {
-        return false;
+        return;
     }
-    const bool erased = it->second.in_flight.erase(token) > 0;
+    it->second.in_flight.erase(token);
     if (it->second.empty()) {
         queues_.erase(it);
     }
-    return erased;
 }
 
 std::vector<ExternalWritebackTask>
@@ -84,14 +87,11 @@ ExternalPoolTaskDispatcher::TakeAllTasks(const UUID& client_id) {
     return tasks;
 }
 
-bool ExternalPoolTaskDispatcher::CancelObjectInQueue(
-    ClientQueue& queue, const std::string& tenant_id,
-    const std::string& key) {
-    bool dropped = false;
+void ExternalPoolTaskDispatcher::CancelObjectInQueue(
+    ClientQueue& queue, const std::string& tenant_id, const std::string& key) {
     for (auto it = queue.pending.begin(); it != queue.pending.end();) {
         if (it->task.tenant_id == tenant_id && it->task.key == key) {
             it = queue.pending.erase(it);
-            dropped = true;
         } else {
             ++it;
         }
@@ -100,45 +100,35 @@ bool ExternalPoolTaskDispatcher::CancelObjectInQueue(
         if (it->second.task.tenant_id == tenant_id &&
             it->second.task.key == key) {
             it = queue.in_flight.erase(it);
-            dropped = true;
         } else {
             ++it;
         }
     }
-    return dropped;
 }
 
-size_t ExternalPoolTaskDispatcher::CancelTasksForObject(
+void ExternalPoolTaskDispatcher::CancelTasksForObject(
     const std::string& tenant_id, const std::string& key) {
-    size_t removed = 0;
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto it = queues_.begin(); it != queues_.end();) {
-        const size_t before = it->second.pending.size() +
-                              it->second.in_flight.size();
         CancelObjectInQueue(it->second, tenant_id, key);
-        const size_t after = it->second.pending.size() +
-                             it->second.in_flight.size();
-        removed += before - after;
         if (it->second.empty()) {
             it = queues_.erase(it);
         } else {
             ++it;
         }
     }
-    return removed;
 }
 
-std::vector<ExternalPoolTaskDispatcher::ExpiredTask>
-ExternalPoolTaskDispatcher::ReapExpired(Clock::time_point now) {
-    std::vector<ExpiredTask> expired;
+std::vector<ExternalWritebackTask> ExternalPoolTaskDispatcher::ReapExpired(
+    Clock::time_point now) {
+    std::vector<ExternalWritebackTask> expired;
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto it = queues_.begin(); it != queues_.end();) {
         auto& queue = it->second;
         for (auto pending = queue.pending.begin();
              pending != queue.pending.end();) {
             if (pending->deadline <= now) {
-                expired.push_back(ExpiredTask{.task = std::move(pending->task),
-                                              .dispatched = false});
+                expired.push_back(std::move(pending->task));
                 pending = queue.pending.erase(pending);
             } else {
                 ++pending;
@@ -147,9 +137,7 @@ ExternalPoolTaskDispatcher::ReapExpired(Clock::time_point now) {
         for (auto inflight = queue.in_flight.begin();
              inflight != queue.in_flight.end();) {
             if (inflight->second.deadline <= now) {
-                expired.push_back(
-                    ExpiredTask{.task = std::move(inflight->second.task),
-                                .dispatched = true});
+                expired.push_back(std::move(inflight->second.task));
                 inflight = queue.in_flight.erase(inflight);
             } else {
                 ++inflight;

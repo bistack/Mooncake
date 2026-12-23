@@ -4768,7 +4768,7 @@ tl::expected<void, ErrorCode> Client::unregisterLocalMemory(
 
 tl::expected<bool, ErrorCode> Client::IsExist(const std::string& key) {
     if (external_pool_backend_) {
-        return IsExistExternalPool(key);
+        return BatchIsExistExternalPool(std::vector<std::string>{key})[0];
     }
     auto result = master_client_.ExistKey(key);
     return result;
@@ -6703,9 +6703,11 @@ TimerScheduler::Duration Client::RunStorageHeartbeatTick() {
             !ping_response.external_pool_writeback_tasks->empty()) {
             {
                 std::lock_guard<std::mutex> lock(external_pool_worker_mutex_);
+                const auto received_at = std::chrono::steady_clock::now();
                 for (auto& task :
                      *ping_response.external_pool_writeback_tasks) {
-                    external_pool_pending_tasks_.push_back(std::move(task));
+                    external_pool_pending_tasks_.push_back(
+                        {std::move(task), received_at});
                 }
             }
             external_pool_worker_cv_.notify_all();
