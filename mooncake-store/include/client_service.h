@@ -1223,6 +1223,12 @@ class Client {
     // outcome per input key.
     std::vector<ExternalPoolLayerMeta> ExternalPoolExistsBatch(
         const std::vector<std::string>& keys);
+    // Returns an empty result if the master hit every key and the external
+    // result was not ready. The master callback runs on the caller's thread.
+    std::vector<ExternalPoolLayerMeta> QueryExternalPoolMeta(
+        const std::vector<std::string>& keys,
+        ExternalPoolMetaQueryTiming& timing,
+        const std::function<bool()>& query_master);
     // One external get_batch call for all keys with slices. Returns one result
     // per input key aligned with keys.
     std::vector<tl::expected<void, ErrorCode>> ExternalPoolGetBatch(
@@ -1319,6 +1325,7 @@ class Client {
     std::shared_ptr<StorageBackend> storage_backend_;
     std::shared_ptr<DistributedStorageBackend> dfs_storage_backend_;
     std::shared_ptr<ExternalPoolBackend> external_pool_backend_;
+    std::unique_ptr<ThreadPool> external_pool_exists_workers_;
     std::atomic<bool> external_pool_worker_running_{false};
     std::thread external_pool_worker_;
     std::mutex external_pool_worker_mutex_;

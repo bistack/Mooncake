@@ -35,6 +35,9 @@ class ThreadPool {
     template <class F, class... Args>
     void enqueue(F&& f, Args&&... args);
 
+    // For optional work that can be skipped when the queue is full.
+    bool try_enqueue(std::function<void()> task, size_t max_queued);
+
     /// Stops the thread pool (waits for current tasks to complete)
     void stop();
 

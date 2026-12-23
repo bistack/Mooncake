@@ -10,6 +10,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -73,6 +74,11 @@ void Client::SetExternalPoolBackend(
     }
     if (!backend) {
         return;
+    }
+    if (const char* fast_path =
+            std::getenv("MOONCAKE_EXTERNAL_POOL_DRAM_FAST_PATH");
+        fast_path != nullptr && std::string_view(fast_path) == "1") {
+        external_pool_exists_workers_ = std::make_unique<ThreadPool>(2);
     }
     external_pool_backend_ = std::move(backend);
     LOG(INFO) << "External NVMe pool backend configured: name="

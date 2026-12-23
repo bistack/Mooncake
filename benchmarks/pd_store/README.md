@@ -50,3 +50,12 @@ times the payload capacity plus a 64-byte header per slot. The direct read
 path also needs a plugin supporting registration. Monitor direct_keys, pinned_keys,
 per-key results and plugin deadlines. A batch selection count alone cannot
 establish read success. Each sub-batch has its own plugin deadline.
+
+Set `MOONCAKE_EXTERNAL_POOL_DRAM_FAST_PATH=1` on the producers to return a
+complete Mooncake metadata hit without waiting for FBS. The two backends
+are queried concurrently when a worker is available. Each client has two
+workers and at most two queued speculative lookups. An unused queued
+lookup can be skipped. Lookups already inside the plugin run to completion.
+If a DRAM data read subsequently fails, the client can still fetch the key
+from FBS. The `external_meta_skipped` log field counts batches for which
+the caller did not consume an FBS metadata result.

@@ -24,6 +24,16 @@ ThreadPool::ThreadPool(size_t num_threads) : stop_flag(false) {
     }
 }
 
+bool ThreadPool::try_enqueue(std::function<void()> task, size_t max_queued) {
+    {
+        std::lock_guard<std::mutex> lock(queue_mutex);
+        if (stop_flag || tasks.size() >= max_queued) return false;
+        tasks.push(std::move(task));
+    }
+    condition.notify_one();
+    return true;
+}
+
 void ThreadPool::stop() {
     {
         std::unique_lock<std::mutex> lock(queue_mutex);

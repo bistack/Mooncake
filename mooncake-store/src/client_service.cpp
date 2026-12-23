@@ -492,6 +492,9 @@ Client::Client(const std::string& local_hostname,
 }
 
 Client::~Client() {
+    if (external_pool_exists_workers_) {
+        external_pool_exists_workers_->stop();
+    }
     if (external_pool_backend_) {
         StopExternalPoolWorker();
     }

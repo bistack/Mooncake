@@ -6765,8 +6765,7 @@ RealClient::batch_get_into_internal(const std::vector<std::string> &keys,
                 results[index] = tl::unexpected(external_results[j].error());
             }
         }
-        // Both-hit keys whose DRAM data read failed reuse the already-merged
-        // external hit with one fallback get_batch (no metadata query).
+        // A DRAM data failure can use FBS if it hit or its lookup was skipped.
         std::vector<size_t> fallback_indices;
         std::vector<std::string> fallback_keys;
         std::unordered_map<std::string, std::vector<Slice>> fallback_slices;
@@ -6776,7 +6775,7 @@ RealClient::batch_get_into_internal(const std::vector<std::string> &keys,
             if (entry.decision.source != ExternalPoolReadSource::kDram) {
                 continue;
             }
-            if (results[i] || !entry.external.IsHit()) {
+            if (results[i] || !entry.external.MayServeFallback()) {
                 continue;
             }
             const ErrorCode error = results[i].error();
@@ -9160,8 +9159,7 @@ RealClient::batch_get_into_multi_buffers_internal(
                 results[index] = tl::unexpected(external_results[j].error());
             }
         }
-        // Both-hit keys whose DRAM data read failed reuse the already-merged
-        // external hit with one fallback get_batch (no metadata query).
+        // A DRAM data failure can use FBS if it hit or its lookup was skipped.
         std::vector<size_t> fallback_indices;
         std::vector<std::string> fallback_keys;
         std::unordered_map<std::string, std::vector<Slice>> fallback_slices;
@@ -9171,7 +9169,7 @@ RealClient::batch_get_into_multi_buffers_internal(
             if (entry.decision.source != ExternalPoolReadSource::kDram) {
                 continue;
             }
-            if (results[i] || !entry.external.IsHit()) {
+            if (results[i] || !entry.external.MayServeFallback()) {
                 continue;
             }
             const ErrorCode error = results[i].error();

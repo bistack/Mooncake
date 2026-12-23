@@ -25,6 +25,7 @@ enum class ExternalPoolMetaState {
     kHit,
     kNotFound,
     kError,
+    kUnchecked,
 };
 
 struct ExternalPoolLayerMeta {
@@ -40,8 +41,14 @@ struct ExternalPoolLayerMeta {
     static ExternalPoolLayerMeta Error(ErrorCode code) {
         return {ExternalPoolMetaState::kError, code};
     }
+    static ExternalPoolLayerMeta Unchecked() {
+        return {ExternalPoolMetaState::kUnchecked, ErrorCode::OK};
+    }
     bool IsHit() const { return state == ExternalPoolMetaState::kHit; }
     bool IsError() const { return state == ExternalPoolMetaState::kError; }
+    bool MayServeFallback() const {
+        return IsHit() || state == ExternalPoolMetaState::kUnchecked;
+    }
 };
 
 enum class ExternalPoolReadSource {

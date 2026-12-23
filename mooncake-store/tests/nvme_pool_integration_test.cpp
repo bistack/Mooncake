@@ -20,6 +20,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -513,6 +514,7 @@ class FakeExternalPoolBackend : public ExternalPoolBackend {
                                    const std::vector<std::string>& keys,
                                    std::vector<int32_t>* exists) override {
         (void)tenant_id;
+        if (exists_gate_.valid()) exists_gate_.wait();
         int delay_ms = 0;
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -627,6 +629,10 @@ class FakeExternalPoolBackend : public ExternalPoolBackend {
         std::lock_guard<std::mutex> lock(mutex_);
         objects_[key] = data;
     }
+    void SetExistsGate(std::shared_future<void> gate) {
+        exists_gate_ = std::move(gate);
+    }
+
     void SetExistsError(const std::string& key, ErrorCode code) {
         std::lock_guard<std::mutex> lock(mutex_);
         exists_errors_[key] = code;
@@ -673,6 +679,7 @@ class FakeExternalPoolBackend : public ExternalPoolBackend {
     std::unordered_map<std::string, uint64_t> exists_calls_;
     std::unordered_map<std::string, uint64_t> get_calls_;
     uint64_t exists_batch_calls_ = 0;
+    std::shared_future<void> exists_gate_;
     uint64_t get_batch_calls_ = 0;
     uint64_t put_calls_ = 0;
 };
@@ -724,6 +731,83 @@ class ExternalPoolReadMergeTest : public ::testing::Test {
     bool started_ = false;
     bool env_saved_ = false;
 };
+
+class ExternalPoolDramFastPathTest : public ExternalPoolReadMergeTest {
+   protected:
+    void SetUp() override {
+        const char* name = "MOONCAKE_EXTERNAL_POOL_DRAM_FAST_PATH";
+        auto saved = SaveEnv(name);
+        setenv(name, "1", 1);
+        ExternalPoolReadMergeTest::SetUp();
+        RestoreEnv(name, saved);
+    }
+};
+
+TEST_F(ExternalPoolDramFastPathTest, AllHitsReturnWhileFbsIsBlocked) {
+    constexpr size_t kSize = 4096;
+    ReplicateConfig config;
+    config.replica_num = 1;
+    ASSERT_TRUE(
+        PutWithRetry(runtime_, "fast-dram", MakePayload(kSize, 1), config));
+    ASSERT_TRUE(
+        PutWithRetry(runtime_, "fast-both", MakePayload(kSize, 2), config));
+    const auto external_payload = MakePayload(kSize, 3);
+    fake_->PutObject("fast-both", external_payload);
+    fake_->PutObject("fast-external", MakePayload(kSize, 4));
+    const std::vector<std::string> hits{"fast-dram", "fast-both"};
+    const std::vector<std::string> mixed{"fast-dram", "fast-external",
+                                         "fast-missing"};
+
+    std::promise<void> fbs_ready;
+    fake_->SetExistsGate(fbs_ready.get_future().share());
+    auto query = std::async(std::launch::async, [&] {
+        return runtime_.client->BatchQueryMerged(hits);
+    });
+    auto exists = std::async(std::launch::async, [&] {
+        return runtime_.client->BatchIsExist(hits);
+    });
+    EXPECT_EQ(query.wait_for(std::chrono::seconds(2)),
+              std::future_status::ready);
+    EXPECT_EQ(exists.wait_for(std::chrono::seconds(2)),
+              std::future_status::ready);
+    auto needs_fbs = std::async(std::launch::async, [&] {
+        return runtime_.client->BatchIsExist(mixed);
+    });
+    EXPECT_EQ(needs_fbs.wait_for(std::chrono::milliseconds(100)),
+              std::future_status::timeout);
+    fbs_ready.set_value();
+
+    auto merged = query.get();
+    auto all = exists.get();
+    auto partial = needs_fbs.get();
+    ASSERT_EQ(merged.size(), 2u);
+    EXPECT_EQ(merged[1].decision.source, ExternalPoolReadSource::kDram);
+    EXPECT_EQ(merged[1].external.state, ExternalPoolMetaState::kUnchecked);
+    ASSERT_EQ(all.size(), 2u);
+    EXPECT_TRUE(all[0].value_or(false));
+    EXPECT_TRUE(all[1].value_or(false));
+    ASSERT_EQ(partial.size(), 3u);
+    EXPECT_TRUE(partial[0].value_or(false));
+    EXPECT_TRUE(partial[1].value_or(false));
+    ASSERT_TRUE(partial[2].has_value());
+    EXPECT_FALSE(*partial[2]);
+
+    // The metadata hit was valid at lookup time. Simulate a replica that
+    // disappears before the data read, using the unchecked external state.
+    merged[1].master_query_result.emplace(
+        std::vector<Replica::Descriptor>{},
+        std::chrono::steady_clock::now() + std::chrono::minutes(1));
+    std::string buffer(kSize, '\0');
+    std::unordered_map<std::string, std::vector<Slice>> slices{
+        {"fast-both", {{buffer.data(), buffer.size()}}}};
+    std::vector<ExternalPoolMergedKeyMeta> fallback;
+    fallback.push_back(std::move(merged[1]));
+    const auto read = runtime_.client->BatchGetWithMergedMeta({"fast-both"},
+                                                              fallback, slices);
+    ASSERT_EQ(read.size(), 1u);
+    ASSERT_TRUE(read[0].has_value()) << toString(read[0].error());
+    EXPECT_EQ(buffer, external_payload);
+}
 
 TEST_F(ExternalPoolReadMergeTest, BoundedReadsKeepOrderAndDuplicateResults) {
     std::vector<std::string> keys{"a", "b", "missing", "c",
