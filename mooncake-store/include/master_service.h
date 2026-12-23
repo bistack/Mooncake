@@ -40,6 +40,8 @@
 #include "mutex.h"
 #include "segment.h"
 #include "local_ssd/manager.h"
+#include "config/external_pool_config.h"
+#include "external_pool_dispatcher.h"
 #include "tenant/quota_policy.h"
 #include "types.h"
 #include "weight_store_manager.h"
@@ -781,6 +783,34 @@ class MasterService {
     auto NotifyOffloadSuccess(
         const UUID& client_id, const std::vector<OffloadTaskItem>& tasks,
         const std::vector<StorageObjectMetadata>& metadatas)
+        -> tl::expected<void, ErrorCode>;
+
+    /**
+     * @brief External NVMe pool writeback heartbeat.
+     *
+     * Returns queued writeback tasks (key + DRAM segment location) for this
+     * client and marks them in flight (token-tracked with a deadline). A
+     * client never holds more than max_tasks_per_heartbeat tasks in flight,
+     * since its worker stores one object at a time.
+     */
+    auto ExternalPoolHeartbeat(const UUID& client_id)
+        -> tl::expected<std::vector<ExternalWritebackTask>, ErrorCode>;
+
+    /**
+     * @brief Reports external pool writeback results for tasks previously
+     * returned by ExternalPoolHeartbeat. For a task queued at PutEnd (eager
+     * writeback) success keeps the DRAM replica as the fast tier and marks
+     * the object landed, so eviction later drops it without another
+     * writeback. For a task queued by eviction, success releases the pinned
+     * DRAM replica and, when it was the object's last replica, erases the
+     * object metadata (the NVMe pool owns the object from then on). On a
+     * first-attempt failure the DRAM replica stays and the object is marked
+     * for the single retry on the next eviction. On the retry, both success
+     * and failure release the source DRAM replica.
+     */
+    auto NotifyExternalPoolWriteback(
+        const UUID& client_id,
+        const std::vector<ExternalWritebackResult>& results)
         -> tl::expected<void, ErrorCode>;
 
     /**
@@ -1564,6 +1594,36 @@ class MasterService {
         const ObjectIdentity& object_id, Replica& replica,
         std::vector<UUID>* mirror_clients = nullptr);
 
+    // External NVMe pool: queues one memory replica of object_id for
+    // writeback by its owning store client. The task carries the segment
+    // name, offset and length so the client can read its local DRAM. `state`
+    // records the phase: kEagerActive for an object queued at its PutEnd
+    // (eager writeback), kFirstActive when eviction queues it. Returns the
+    // task token; appends the owner client to mirror_clients.
+    tl::expected<uint64_t, ErrorCode> PushExternalPoolWriteback(
+        const ObjectIdentity& object_id, Replica& replica,
+        route::ObjectState& state, std::vector<UUID>* mirror_clients,
+        bool eager = false);
+    // Aborts the object's external writeback task when it still carries
+    // `token`: a first attempt keeps DRAM and marks the single retry due, a
+    // retry releases the source replica. Caller holds master_state_mutex_.
+    void AbortExternalPoolTask(const ObjectIdentity& object_id, uint64_t token);
+    // Aborts every pending and in-flight external writeback task of a client
+    // (client offboarding). Caller holds master_state_mutex_.
+    void AbortExternalPoolClientTasksLocked(const UUID& client_id);
+    // Removes the external writeback source replica of an object under its
+    // key lock, releasing the pin and the task, cancelling dispatcher state
+    // for the key and erasing metadata when it was the last replica. Returns
+    // the number of replicas erased.
+    size_t ReleaseExternalPoolSourceLocked(MetadataAccessorRW& accessor,
+                                           const ObjectIdentity& object_id,
+                                           ReplicaID source_id);
+    // Reaps external writeback tasks whose deadline passed: first attempts
+    // keep DRAM and mark the single retry due; retries release the source
+    // replica (fallback when the client never reports).
+    void ReapExpiredExternalPoolTasks(
+        std::chrono::system_clock::time_point now);
+
     // Cancels the offload task on `object_id`, releasing the source refcnt
     // and dropping the task marker along with its mirrors. Returns false
     // without touching the task if any mirror has already been drained by a
@@ -2091,6 +2151,8 @@ class MasterService {
     SegmentManager segment_manager_;
     LocalSsdManager local_ssd_manager_;
     NoFSegmentManager nof_segment_manager_;
+    const ExternalPoolConfig external_pool_config_;
+    ExternalPoolTaskDispatcher external_pool_dispatcher_;
     BufferAllocatorType memory_allocator_type_;
     const AllocationStrategyType allocation_strategy_type_;
     std::shared_ptr<AllocationStrategy> allocation_strategy_;

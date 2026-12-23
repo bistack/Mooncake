@@ -256,6 +256,10 @@ class WrappedMasterService {
         const UUID& client_id, const std::vector<OffloadTaskItem>& tasks,
         const std::vector<StorageObjectMetadata>& metadatas);
 
+    tl::expected<void, ErrorCode> NotifyExternalPoolWriteback(
+        const UUID& client_id,
+        const std::vector<ExternalWritebackResult>& results);
+
     // Promotion-on-hit RPCs.
     tl::expected<std::vector<PromotionTaskItem>, ErrorCode>
     PromotionObjectHeartbeat(const UUID& client_id);

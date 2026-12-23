@@ -18,6 +18,14 @@ tl::expected<Effect, ErrorCode> OffloadingReclaimer::Apply(
         })) {
         return inner_.Apply(ns, hold, plan, so_far);
     }
+    // External NVMe pool: an object whose eager writeback landed already has
+    // its copy there, so its memory goes through the inner reclaimer as it
+    // is.
+    if (queue_.ExternalPoolEnabled() &&
+        hold.state().external_writeback_state() ==
+            route::ExternalWritebackState::kLanded) {
+        return inner_.Apply(ns, hold, plan, so_far);
+    }
     // The replica an offload in flight pinned keeps the data until it lands.
     if (hold.state().offloading_task.has_value()) {
         return inner_.Apply(ns, hold, plan, so_far);
@@ -30,13 +38,15 @@ tl::expected<Effect, ErrorCode> OffloadingReclaimer::Apply(
     for (const ReplicaID id : plan.release) {
         Replica* source = metadata.GetReplicaByID(id);
         std::vector<UUID> mirror_clients;
+        uint64_t token = 0;
         if (source == nullptr ||
-            !queue_.Push(ns.id(), hold.key(), *source, &mirror_clients)) {
+            !queue_.PushWithState(ns.id(), hold.key(), *source, hold.state(),
+                                  &mirror_clients, token)) {
             continue;
         }
         source->inc_refcnt();
         hold.state().offloading_task =
-            OffloadingTask{id, Clock::now(), std::move(mirror_clients)};
+            OffloadingTask{id, Clock::now(), std::move(mirror_clients), token};
 
         Plan rest;
         for (const ReplicaID other : plan.release) {

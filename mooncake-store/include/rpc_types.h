@@ -64,6 +64,11 @@ YLT_REFL(ReplicaActionLease, proposal_id, lease_id, action, tenant_id, key,
 struct PingResponse {
     ViewVersionId view_version_id;
     ClientStatus client_status;
+    // External NVMe pool writeback tasks queued by the master for this
+    // client; empty when the external pool is disabled. Carried by the
+    // existing Ping heartbeat instead of a separate heartbeat RPC.
+    struct_pack::compatible<std::vector<ExternalWritebackTask>, 1>
+        external_pool_writeback_tasks;
 
     PingResponse() = default;
     PingResponse(ViewVersionId view_version, ClientStatus status)
@@ -76,7 +81,8 @@ struct PingResponse {
                   << ", client_status: " << response.client_status << " }";
     }
 };
-YLT_REFL(PingResponse, view_version_id, client_status);
+YLT_REFL(PingResponse, view_version_id, client_status,
+         external_pool_writeback_tasks);
 
 /**
  * @brief Response structure for GetReplicaList operation

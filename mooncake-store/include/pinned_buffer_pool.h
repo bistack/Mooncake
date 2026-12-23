@@ -1,5 +1,6 @@
 #pragma once
 
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -136,6 +137,124 @@ class PinnedBufferPool {
     const size_t max_pool_size_;
     std::mutex mutex_;
     std::vector<Buffer> pool_;
+};
+
+/**
+ * PinnedStagingPool: contiguous pinned staging slab for external NVMe pool
+ * device readback.
+ *
+ * The whole slab is allocated once at client startup (page-locked) and carved
+ * into fixed-size slots. Every slot reserves kPageHeaderBytes of writable
+ * space immediately before its payload pointer. That layout lets an external
+ * pool plugin register the slab once as its RDMA read pool and write the page
+ * (header + payload) directly into the slot, so the readback only copies once
+ * (pinned slot -> device). Slots are reused across requests; the request path
+ * never allocates.
+ *
+ * When no slot is available or a request exceeds slot_bytes, Acquire returns
+ * a pageable fallback buffer (pinned == false) so the request still succeeds.
+ */
+class PinnedStagingPool {
+   public:
+    // Page header space reserved before every slot payload. The charm
+    // kvstore plugin's direct-read layout expects 64 writable bytes before
+    // the destination pointer (page header prefix).
+    static constexpr size_t kPageHeaderBytes = 64;
+
+    struct Buffer {
+        char* data = nullptr;  // payload start; header space at data - 64
+        bool pinned = false;
+        bool direct = false;  // true when backed by a registered slab slot
+        size_t slot = 0;
+        PinnedBufferPool::Buffer fallback;  // owns pageable/shared-pool buffer
+
+        static Buffer FromPoolBuffer(PinnedBufferPool::Buffer buf) {
+            Buffer out;
+            out.data = buf.data;
+            out.pinned = buf.pinned_host.addr != nullptr;
+            out.fallback = std::move(buf);
+            return out;
+        }
+    };
+
+    PinnedStagingPool() = default;
+    PinnedStagingPool(const PinnedStagingPool&) = delete;
+    PinnedStagingPool& operator=(const PinnedStagingPool&) = delete;
+
+    // Allocates one contiguous pinned region of
+    // slot_count * (kPageHeaderBytes + slot_bytes) bytes. Returns false when
+    // no accelerator can allocate it; the pool then stays uninitialized and
+    // Acquire falls back to pageable memory.
+    bool Initialize(size_t slot_count, size_t slot_bytes) {
+        if (slot_count == 0 || slot_bytes == 0) return false;
+        const size_t stride = kPageHeaderBytes + slot_bytes;
+        if (slot_count > std::numeric_limits<size_t>::max() / stride) {
+            return false;
+        }
+        const size_t total = slot_count * stride;
+        auto accelerators =
+            device::GetAcceleratorRegistry().RuntimeAccelerators();
+        for (auto* accelerator : accelerators.Devices()) {
+            auto host = accelerator->AllocatePinnedHost(total);
+            if (host.addr) {
+                slab_ = std::move(host);
+                break;
+            }
+        }
+        if (!slab_.addr) return false;
+        slot_count_ = slot_count;
+        slot_bytes_ = slot_bytes;
+        stride_ = stride;
+        free_slots_.clear();
+        free_slots_.reserve(slot_count);
+        for (size_t i = slot_count; i > 0; --i) {
+            free_slots_.push_back(i - 1);
+        }
+        return true;
+    }
+
+    Buffer Acquire(size_t size) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (slab_.addr != nullptr && size <= slot_bytes_ &&
+                !free_slots_.empty()) {
+                const size_t slot = free_slots_.back();
+                free_slots_.pop_back();
+                Buffer buf;
+                buf.data = static_cast<char*>(slab_.addr) + slot * stride_ +
+                           kPageHeaderBytes;
+                buf.pinned = true;
+                buf.direct = true;
+                buf.slot = slot;
+                return buf;
+            }
+        }
+        Buffer buf;
+        buf.fallback = PinnedBufferPool::Buffer::Pageable(size);
+        buf.data = buf.fallback.data;
+        return buf;
+    }
+
+    void Release(Buffer buf) {
+        if (!buf.direct) return;  // pageable fallback frees on destruction
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (slab_.addr != nullptr && buf.slot < slot_count_) {
+            free_slots_.push_back(buf.slot);
+        }
+    }
+
+    void* region_base() const { return slab_.addr; }
+    size_t region_bytes() const { return slab_.size; }
+    size_t slot_count() const { return slot_count_; }
+    size_t slot_bytes() const { return slot_bytes_; }
+
+   private:
+    PinnedHostBuffer slab_;
+    size_t slot_count_ = 0;
+    size_t slot_bytes_ = 0;
+    size_t stride_ = 0;
+    std::vector<size_t> free_slots_;
+    std::mutex mutex_;
 };
 
 }  // namespace mooncake

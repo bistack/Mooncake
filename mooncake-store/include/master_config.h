@@ -7,6 +7,7 @@
 #include <glog/logging.h>
 
 #include "config/metrics_bootstrap_config.h"
+#include "config/external_pool_config.h"
 #include "config_helper.h"
 #include "types.h"
 
@@ -562,6 +563,10 @@ class WrappedMasterServiceConfig {
     bool offload_force_evict = false;
     size_t offloading_queue_limit = 50000;
     double offload_cap_ratio = 0.5;
+    // External NVMe pool writeback on eviction. Defaults come from
+    // MOONCAKE_EXTERNAL_POOL_* environment variables; tests may override.
+    ExternalPoolConfig external_pool_config =
+        ExternalPoolConfig::FromEnvironment();
     bool promotion_on_hit = false;
     uint32_t promotion_admission_threshold = 2;
     uint32_t promotion_queue_limit = 50000;
@@ -1231,6 +1236,8 @@ class MasterServiceConfig {
     bool offload_force_evict = false;
     size_t offloading_queue_limit = 50000;
     double offload_cap_ratio = 0.5;
+    ExternalPoolConfig external_pool_config =
+        ExternalPoolConfig::FromEnvironment();
     bool promotion_on_hit = false;
     uint32_t promotion_admission_threshold = 2;
     uint32_t promotion_queue_limit = 50000;
@@ -1322,6 +1329,7 @@ class MasterServiceConfig {
         offload_force_evict = config.offload_force_evict;
         offloading_queue_limit = config.offloading_queue_limit;
         offload_cap_ratio = config.offload_cap_ratio;
+        external_pool_config = config.external_pool_config;
         promotion_on_hit = config.promotion_on_hit;
         promotion_admission_threshold = config.promotion_admission_threshold;
         promotion_queue_limit = config.promotion_queue_limit;

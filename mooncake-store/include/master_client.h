@@ -548,6 +548,11 @@ class MasterClient {
         const UUID& client_id, const std::vector<OffloadTaskItem>& tasks,
         const std::vector<StorageObjectMetadata>& metadatas);
 
+    // External NVMe pool writeback result report (tasks ride on Ping()).
+    [[nodiscard]] tl::expected<void, ErrorCode> NotifyExternalPoolWriteback(
+        const UUID& client_id,
+        const std::vector<ExternalWritebackResult>& results);
+
     /**
      * @brief Heartbeat-driven pull of pending L2->L1 promotion work for a
      * client. Returns tenant-scoped tasks the caller should read from local

@@ -276,6 +276,37 @@ struct OffloadTaskItem {
 };
 YLT_REFL(OffloadTaskItem, tenant_id, key, size);
 
+// External NVMe pool writeback: a task the master queues for a DRAM object,
+// at its PutEnd (eager writeback) or when it is evicted before that landed.
+// The master sends it in the heartbeat response; the store client reads the
+// local DRAM region [segment_name, offset, offset + length) and stores the
+// object into the external pool, then reports the result together with the
+// token. The master pins the source for timeout_ms after handing the task
+// out.
+struct ExternalWritebackTask {
+    std::string tenant_id;
+    std::string key;
+    std::string segment_name;
+    uint64_t offset{0};
+    uint64_t length{0};
+    uint64_t token{0};
+    uint64_t timeout_ms{0};
+};
+YLT_REFL(ExternalWritebackTask, tenant_id, key, segment_name, offset, length,
+         token, timeout_ms);
+
+// Result of one ExternalWritebackTask. A failed first attempt keeps the
+// object in DRAM and marks the single retry due; the retry releases the
+// source DRAM replica whether it succeeds or fails.
+struct ExternalWritebackResult {
+    std::string tenant_id;
+    std::string key;
+    uint64_t token{0};
+    bool success{false};
+    std::string error;
+};
+YLT_REFL(ExternalWritebackResult, tenant_id, key, token, success, error);
+
 struct PromotionTaskItem {
     std::string tenant_id;
     std::string key;

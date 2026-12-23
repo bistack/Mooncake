@@ -23,6 +23,8 @@
 #include "transfer_engine.h"
 #include "transfer_task.h"
 #include "types.h"
+#include "external_pool_backend.h"
+#include "external_pool_read_merge.h"
 #include "replica.h"
 #include "master_metric_manager.h"
 #include "count_min_sketch.h"
@@ -72,6 +74,16 @@ class QueryResult {
     }
 };
 
+// Per-key metadata produced by the parallel two-layer query at the start of
+// a batch read (Master batch query vs external exists_batch): one entry per
+// requested key, in input order.
+struct ExternalPoolMergedKeyMeta {
+    // Master metadata when the Master layer hit; absent otherwise.
+    std::optional<QueryResult> master_query_result;
+    ExternalPoolLayerMeta external;
+    ExternalPoolReadDecision decision;
+};
+
 /**
  * @brief Client for interacting with the mooncake distributed object store
  */
@@ -111,6 +123,17 @@ class Client {
     using WriteBufferStager =
         std::function<tl::expected<std::vector<Slice>, ErrorCode>(
             const std::vector<Slice>&)>;
+
+    // External NVMe pool backend (loaded from MOONCAKE_NVME_POOL_LIB or
+    // injected directly). Configure once; a null backend disables the
+    // integration. Starts the writeback heartbeat worker when non-null.
+    void SetExternalPoolBackend(std::shared_ptr<ExternalPoolBackend> backend);
+    bool HasExternalPoolBackend() const {
+        return external_pool_backend_ != nullptr;
+    }
+    // Snapshot of the parallel two-layer metadata merge counters used by the
+    // external-pool read path (Get/BatchGet/IsExist/BatchIsExist).
+    ExternalPoolReadMergeStats GetExternalPoolReadMergeStatsForTesting() const;
 
     const UUID& getClientId() const { return client_id_; }
     const std::string& tenant_id() const { return master_client_.tenant_id(); }
@@ -167,6 +190,48 @@ class Client {
     std::vector<tl::expected<void, ErrorCode>> BatchGet(
         const std::vector<std::string>& object_keys,
         std::unordered_map<std::string, std::vector<Slice>>& slices);
+
+    // ---- External NVMe pool read path (entered only when a backend is set)
+    // ----
+
+    // Start of the unified batch read path: issues the Master batch query and
+    // one external exists_batch call concurrently, merges per key (DRAM hit
+    // preferred) and returns one merged entry per key. No data is fetched
+    // here.
+    std::vector<ExternalPoolMergedKeyMeta> BatchQueryMerged(
+        const std::vector<std::string>& object_keys);
+
+    // Data phase after BatchQueryMerged(): keys resolved to DRAM are read with
+    // one BatchGetMasterData call while keys resolved to the external pool are
+    // read with one external get_batch call in parallel. Both-hit keys stay on
+    // the DRAM path (DRAM preferred); if their DRAM data read fails with a
+    // missing/transfer error, the already-merged external hit is reused for a
+    // fallback get_batch without any additional metadata query.
+    std::vector<tl::expected<void, ErrorCode>> BatchGetWithMergedMeta(
+        const std::vector<std::string>& object_keys,
+        const std::vector<ExternalPoolMergedKeyMeta>& merged,
+        std::unordered_map<std::string, std::vector<Slice>>& slices,
+        bool group_by_target = false);
+
+    // DRAM-only batch data read. Callers that already merged metadata at the
+    // read start point (RealClient) use this so no second metadata query is
+    // issued.
+    std::vector<tl::expected<void, ErrorCode>> BatchGetMasterData(
+        const std::vector<std::string>& object_keys,
+        const std::vector<QueryResult>& query_results,
+        std::unordered_map<std::string, std::vector<Slice>>& slices,
+        bool group_by_target = false);
+
+    // External-pool-only batch data read: one backend get_batch call for all
+    // keys. No metadata is queried.
+    std::vector<tl::expected<void, ErrorCode>> BatchGetExternalData(
+        const std::vector<std::string>& object_keys,
+        const std::unordered_map<std::string, std::vector<Slice>>& slices);
+
+    // Records the timing of a data phase (DRAM batch get || external
+    // get_batch) so the read telemetry includes data-phase overlap.
+    void ObserveExternalPoolDataPhase(
+        const ExternalPoolMetaQueryTiming& timing);
 
     /**
      * @brief Batch query IP addresses for multiple client IDs.
@@ -1134,6 +1199,64 @@ class Client {
         const ReplicateConfig& config, const std::vector<PutOperation>& ops,
         const std::vector<size_t>& indices) const;
 
+    // External NVMe pool helpers.
+    tl::expected<void, ErrorCode> InitExternalPool();
+    void ExternalPoolWorkerLoop();
+    void StopExternalPoolWorker();
+    // A writeback task as received, with when it arrived. The master pins the
+    // source only for the task's timeout_ms, so one that waited longer is
+    // reported failed instead of reading memory that may have been reused.
+    struct ReceivedExternalWritebackTask {
+        ExternalWritebackTask task;
+        std::chrono::steady_clock::time_point received_at;
+    };
+    // Asks the master for this client's writeback tasks through the same
+    // Ping heartbeat RunStorageHeartbeatTick uses. Called by the writeback
+    // worker when it runs out of tasks, so writeback follows the Put rate
+    // instead of the 1 s storage heartbeat.
+    std::vector<ExternalWritebackTask> PullExternalWritebackTasks();
+    std::vector<ExternalWritebackResult> ExecuteExternalWritebackTasks(
+        const std::vector<ReceivedExternalWritebackTask>& tasks,
+        ThreadPool* writers);
+    // One external exists_batch call for the whole key list (duplicates are
+    // collapsed to one batch entry and fanned back out). Returns one layer
+    // outcome per input key.
+    std::vector<ExternalPoolLayerMeta> ExternalPoolExistsBatch(
+        const std::vector<std::string>& keys);
+    // One external get_batch call for all keys with slices. Returns one result
+    // per input key aligned with keys.
+    std::vector<tl::expected<void, ErrorCode>> ExternalPoolGetBatch(
+        const std::vector<std::string>& keys,
+        const std::unordered_map<std::string, std::vector<Slice>>& slices);
+    // External-pool read helpers used by the conditional dispatch branches in
+    // Get/BatchGet/IsExist/BatchIsExist. Their definitions live in
+    // src/external_pool_read.cpp.
+    tl::expected<void, ErrorCode> GetSingleExternalPool(
+        const std::string& object_key, std::vector<Slice>& slices);
+    std::vector<tl::expected<void, ErrorCode>> BatchGetWithExternalPool(
+        const std::vector<std::string>& object_keys,
+        std::unordered_map<std::string, std::vector<Slice>>& slices);
+    tl::expected<void, ErrorCode> GetWithExternalPool(
+        const std::string& object_key, const QueryResult& query_result,
+        std::vector<Slice>& slices);
+    std::vector<tl::expected<void, ErrorCode>> BatchGetPreQueriedExternalPool(
+        const std::vector<std::string>& object_keys,
+        const std::vector<QueryResult>& query_results,
+        std::unordered_map<std::string, std::vector<Slice>>& slices,
+        bool group_by_target);
+    std::vector<tl::expected<bool, ErrorCode>> BatchIsExistExternalPool(
+        const std::vector<std::string>& keys);
+    // True when MOONCAKE_NVME_POOL_LIB is set; gates the external-pool init
+    // branch in Client::CreateWithError.
+    bool ExternalPoolRequested() const;
+    // Records one merged key outcome into the telemetry counters.
+    void RecordExternalPoolReadMerge(const ExternalPoolLayerMeta& master,
+                                     const ExternalPoolLayerMeta& external,
+                                     const ExternalPoolReadDecision& decision);
+    // Records the timing of one concurrent metadata phase.
+    void RecordExternalPoolMetaTiming(
+        const ExternalPoolMetaQueryTiming& timing);
+
     // Client identification
     const UUID client_id_;
 
@@ -1185,9 +1308,38 @@ class Client {
     // Pinned host memory pool for GPU D2H staging (must outlive
     // write_thread_pool_)
     std::unique_ptr<PinnedBufferPool> pinned_buffer_pool_;
+    // Dedicated pinned staging slab for external NVMe pool device readback.
+    // Preallocated in InitExternalPool as one contiguous region (64-byte page
+    // header reserved per slot) so the plugin can register it once as an RDMA
+    // direct-read pool. Its quota is separate from the shared D2H staging
+    // pool (pinned_buffer_pool_) and the request path only acquires/releases
+    // existing slots.
+    std::unique_ptr<PinnedStagingPool> external_pool_stage_pool_;
     ThreadPool write_thread_pool_;
     std::shared_ptr<StorageBackend> storage_backend_;
     std::shared_ptr<DistributedStorageBackend> dfs_storage_backend_;
+    std::shared_ptr<ExternalPoolBackend> external_pool_backend_;
+    std::atomic<bool> external_pool_worker_running_{false};
+    std::thread external_pool_worker_;
+    std::mutex external_pool_worker_mutex_;
+    std::condition_variable external_pool_worker_cv_;
+    std::vector<ReceivedExternalWritebackTask> external_pool_pending_tasks_;
+    std::atomic<uint64_t> external_pool_heartbeat_interval_ms_{100};
+    // Parallel two-layer read/meta merge telemetry.
+    std::atomic<uint64_t> external_pool_merge_keys_{0};
+    std::atomic<uint64_t> external_pool_dram_selected_{0};
+    std::atomic<uint64_t> external_pool_external_selected_{0};
+    std::atomic<uint64_t> external_pool_both_hit_{0};
+    std::atomic<uint64_t> external_pool_master_errors_{0};
+    std::atomic<uint64_t> external_pool_external_errors_{0};
+    std::atomic<uint64_t> external_pool_not_found_{0};
+    std::atomic<uint64_t> external_pool_none_error_{0};
+    std::atomic<uint64_t> external_pool_parallel_overlaps_{0};
+    std::atomic<uint64_t> external_pool_query_batches_{0};
+    std::atomic<uint64_t> external_pool_master_meta_batch_rpcs_{0};
+    std::atomic<uint64_t> external_pool_exists_batch_rpcs_{0};
+    std::atomic<uint64_t> external_pool_get_batch_rpcs_{0};
+    std::atomic<uint64_t> external_pool_data_phase_overlaps_{0};
 
     // Probe used by healDanglingLocalDiskReplica to prove a completed
     // LOCAL_DISK replica's backing file is gone. Installed by the owner of

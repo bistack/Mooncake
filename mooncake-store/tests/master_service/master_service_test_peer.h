@@ -219,6 +219,31 @@ class MasterServiceTestPeer {
         return service.local_ssd_manager_;
     }
 
+    static void StopEvictionForTesting(MasterService& service) {
+        service.eviction_running_.store(false, std::memory_order_relaxed);
+        if (service.eviction_thread_.joinable()) {
+            service.eviction_thread_.join();
+        }
+    }
+
+    // External NVMe pool writeback: drives the periodic reaper at an explicit
+    // time and observes dispatcher/per-object phase state.
+    void ReapExpiredExternalPoolTasksForTesting(
+        std::chrono::system_clock::time_point now) {
+        service_.ReapExpiredExternalPoolTasks(now);
+    }
+    // What client offboarding does to its external writeback tasks.
+    void AbortExternalPoolClientTasksForTesting(const UUID& client_id) {
+        std::shared_lock lock(service_.master_state_mutex_);
+        service_.AbortExternalPoolClientTasksLocked(client_id);
+    }
+    size_t ExternalPoolPendingTasksForTesting(const UUID& client_id) const {
+        return service_.external_pool_dispatcher_.PendingFor(client_id);
+    }
+    size_t ExternalPoolInFlightTasksForTesting(const UUID& client_id) const {
+        return service_.external_pool_dispatcher_.InFlightFor(client_id);
+    }
+
     // One namespace per tenant id written to, owning that tenant's object
     // route and its group index.
     static auto& Namespaces(MasterService& service) {

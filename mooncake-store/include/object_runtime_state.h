@@ -47,6 +47,7 @@ struct OffloadingTask {
     // offload is pushed once per completed MEMORY replica and those
     // replicas may live on different clients.
     std::vector<UUID> mirror_clients;
+    uint64_t token = 0;  // Nonzero only for an external pool task.
 };
 
 // Tracks an in-flight LOCAL_DISK -> MEMORY copy. The source

@@ -258,6 +258,11 @@ struct RpcNameTraits<&WrappedMasterService::NotifyOffloadSuccess> {
 };
 
 template <>
+struct RpcNameTraits<&WrappedMasterService::NotifyExternalPoolWriteback> {
+    static constexpr const char* value = "NotifyExternalPoolWriteback";
+};
+
+template <>
 struct RpcNameTraits<&WrappedMasterService::PromotionObjectHeartbeat> {
     static constexpr const char* value = "PromotionObjectHeartbeat";
 };
@@ -1274,6 +1279,19 @@ tl::expected<void, ErrorCode> MasterClient::NotifyOffloadSuccess(
 
     auto result = invoke_rpc<&WrappedMasterService::NotifyOffloadSuccess, void>(
         client_id, tasks, metadatas);
+    timer.LogResponseExpected(result);
+    return result;
+}
+
+tl::expected<void, ErrorCode> MasterClient::NotifyExternalPoolWriteback(
+    const UUID& client_id,
+    const std::vector<ExternalWritebackResult>& results) {
+    ScopedVLogTimer timer(1, "MasterClient::NotifyExternalPoolWriteback");
+    timer.LogRequest("client_id=", client_id,
+                     ", results_count=", results.size());
+    auto result =
+        invoke_rpc<&WrappedMasterService::NotifyExternalPoolWriteback, void>(
+            client_id, results);
     timer.LogResponseExpected(result);
     return result;
 }
