@@ -1,6 +1,7 @@
 """Apply the M31 experiment to the image's already generated, topology-aware config."""
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -17,7 +18,8 @@ def render(root, target, role, install, batch_limit=16384):
     config = direct["kv_connector_extra_config"]
     local = config["device_name"]
     assert sorted(local.values()) == [f"mlx5_{i}" for i in range(10, 18)]
-    cfg["engine_id"] = "m31-rel314-" + role
+    prefix = os.environ.get("M31_ENGINE_PREFIX", "m31-rel314")
+    cfg["engine_id"] = prefix + "-" + role
     if is_p:
         cfg["kv_connector_extra_config"]["connectors"] = [
             direct,
@@ -26,7 +28,7 @@ def render(root, target, role, install, batch_limit=16384):
                 "kv_role": "kv_both",
                 "kv_load_failure_policy": "recompute",
                 "kv_connector_extra_config": {
-                    "cache_prefix": "m31-rel314-shared",
+                    "cache_prefix": prefix + "-shared",
                     "enable_lookup": True,
                     "lookup_async": True,
                     "load_async": True,

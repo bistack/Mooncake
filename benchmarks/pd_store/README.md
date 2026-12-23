@@ -9,6 +9,12 @@ The launcher for the M31 image generates a GPU-specific configuration and
 a connector in a scratch directory. Work on a disposable copy of that
 directory and a writable copy of the image's connector package.
 
+* In each producer container with the same library path as the model,
+  run `python check_fbs_runtime.py`. The FBS reader opens librdmacm on demand.
+  A host test or a successful write cannot verify this path. Provide the
+  matching rdma-core runtime and RDMA CM device before starting workers.
+* Set the same fresh `M31_ENGINE_PREFIX` on all roles for a cold run. Use
+  a new FBS namespace on the owners and readers as well.
 * Run `python check_sender.py GENERATED CONNECTOR_DIR ROLE` before installation
   for roles p0, p1 and d. The mock checks boundary sizes, order and failure
   propagation. It does not measure network performance.
@@ -19,7 +25,7 @@ directory and a writable copy of the image's connector package.
   A failed chunk stops the logical send. Earlier writes are not rolled back.
   Each call has the release engine's own timeout.
 * Configure the external pool library, client options, Store configuration and
-  VLLM_HOST_IP in a disposable test client. Run `python check_eager.py`.
+  VLLM_HOST_IP in each producer container. Run `python check_eager.py`.
   Enter `landed` only after all 32 distinct probe keys have appeared in the
   master's successful writeback log with kept_dram=1. The probe removes its
   own DRAM replicas and verifies the external payloads byte for byte.
