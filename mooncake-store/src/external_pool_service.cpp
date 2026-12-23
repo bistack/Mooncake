@@ -24,11 +24,14 @@ auto MasterService::ExternalPoolHeartbeat(const UUID& client_id)
     if (!external_pool_config_.enabled) {
         return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
     }
-    std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
-    std::shared_lock<std::shared_mutex> lock(client_mutex_);
-    if (!ok_client_.contains(client_id)) {
+    // MountSegment creates the serving record before ReMountSegment
+    // acknowledges the client in ok_client_. Follow the release lock order.
+    const auto record = FindClientRecord(client_id);
+    auto guard = record ? record->TryAcquireServingGuard() : std::nullopt;
+    if (!guard) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
+    std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     return external_pool_dispatcher_.TakePending(
         client_id, external_pool_config_.max_tasks_per_heartbeat,
         external_pool_config_.max_tasks_per_heartbeat,
@@ -212,6 +215,11 @@ auto MasterService::NotifyExternalPoolWriteback(
     -> tl::expected<void, ErrorCode> {
     if (!external_pool_config_.enabled) {
         return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+    }
+    const auto record = FindClientRecord(client_id);
+    auto guard = record ? record->TryAcquireRetainingGuard() : std::nullopt;
+    if (!guard) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     for (const auto& result : results) {
