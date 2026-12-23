@@ -1335,11 +1335,8 @@ void WorkerPool::performPostSend(int thread_id) {
     for (auto &entry : local_slice_queue) {
         if (entry.second.empty()) continue;
 
-        if (Transport::BatchDesc::cancelled_batches.load(
-                std::memory_order_relaxed)) {
-            failCancelledSlices(entry.second);
-            if (entry.second.empty()) continue;
-        }
+        failCancelledSlices(entry.second);
+        if (entry.second.empty()) continue;
 #ifdef USE_FAKE_POST_SEND
         for (auto &slice : entry.second) slice->markSuccess();
         processed_slice_count_.fetch_add(entry.second.size());
@@ -2985,6 +2982,13 @@ bool WorkerPool::shouldRetrySlice(Transport::Slice *slice) {
 }
 
 size_t WorkerPool::failCancelledSlices(SliceList &slice_list) {
+    // Short posts and exhausted CQ credits can leave a large suffix here
+    // on every poll. Avoid walking it before and after each post when no
+    // batch is cancelled. The endpoint still checks each chain under its
+    // lifecycle lock, synchronized with cancelBatch().
+    if (!Transport::BatchDesc::cancelled_batches.load(std::memory_order_relaxed))
+        return 0;
+
     auto end = std::remove_if(slice_list.begin(), slice_list.end(),
                               [](Transport::Slice *slice) {
                                   if (!Transport::isSliceCancelled(slice))

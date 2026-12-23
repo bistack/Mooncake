@@ -246,6 +246,23 @@ TEST_F(WorkerPoolCancelTest, FailCancelledSlicesKeepsQueueWithoutCancel) {
     EXPECT_EQ(static_cast<uint64_t>(live.task().failed_slice_count), 0u);
 }
 
+TEST_F(WorkerPoolCancelTest, CancellationAfterShortPostFiltersRemainingQueue) {
+    FakeBatch first(2);
+    FakeBatch second(1);
+    std::vector<Transport::Slice *> queue = {first.slice(0), second.slice(0),
+                                             first.slice(1)};
+    EXPECT_EQ(WorkerPoolTestPeer::failCancelledSlices(*worker_pool_, queue),
+              0u);
+    queue.erase(queue.begin());
+    first.cancel();
+    EXPECT_EQ(WorkerPoolTestPeer::failCancelledSlices(*worker_pool_, queue),
+              1u);
+    ASSERT_EQ(queue.size(), 1u);
+    EXPECT_EQ(queue.front(), second.slice(0));
+    EXPECT_EQ(first.slice(0)->status, Transport::Slice::PENDING);
+    EXPECT_EQ(first.slice(1)->status, Transport::Slice::FAILED);
+}
+
 TEST_F(WorkerPoolCancelTest, CancelledSliceIsNotRetried) {
     FakeBatch live(1);
     FakeBatch cancelled(1);
