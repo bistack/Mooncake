@@ -2,6 +2,8 @@
 
 #include <glog/logging.h>
 #include <chrono>
+#include <cstdlib>
+#include <string_view>
 #include <thread>
 
 #include "common/byte_size.h"
@@ -35,6 +37,28 @@ std::map<std::string, std::string> WithBuildInfoLabels(
 
 }  // anonymous namespace
 
+ExternalPoolMetric::ExternalPoolMetric(
+    const std::map<std::string, std::string>& labels)
+    : latency_us("mooncake_external_pool_latency_us",
+                 "External pool client stage latency (microseconds)",
+                 kLatencyBucket, labels, {"stage"}),
+      batch_keys("mooncake_external_pool_batch_keys",
+                 "Keys per batch at the specified client stage",
+                 {1, 4, 8, 16, 24, 32, 64, 128, 256, 512, 768, 1024, 1536, 2048,
+                  4096, 8192, 16384, 32768, 65536},
+                 labels, {"stage"}),
+      events("mooncake_external_pool_events_total",
+             "External pool client events or key outcomes", labels, {"event"}),
+      bytes("mooncake_external_pool_bytes_total",
+            "External pool client payload bytes", labels, {"stage"}) {}
+
+void ExternalPoolMetric::serialize(std::string& str) {
+    latency_us.serialize(str);
+    batch_keys.serialize(str);
+    events.serialize(str);
+    bytes.serialize(str);
+}
+
 ClientMetric::ClientMetric(uint64_t interval_seconds,
                            const std::map<std::string, std::string>& labels,
                            bool bandwidth_reporting_enabled,
@@ -57,6 +81,10 @@ ClientMetric::ClientMetric(uint64_t interval_seconds,
       metrics_interval_seconds_(interval_seconds),
       bandwidth_reporting_enabled_(bandwidth_reporting_enabled),
       master_rpc_metrics_enabled_(master_rpc_metrics_enabled) {
+    if (const char* enabled = std::getenv("MOONCAKE_EXTERNAL_POOL_METRICS");
+        enabled != nullptr && std::string_view(enabled) == "1") {
+        external_pool_metric = std::make_unique<ExternalPoolMetric>(labels);
+    }
     // Set once: the compiled-in version never changes at runtime.
     build_info.update(1);
     last_report_snapshot_ = TransferSnapshot{
@@ -107,6 +135,9 @@ void ClientMetric::serialize(std::string& str) {
     allocator_metric.serialize(str);
     build_info.serialize(str);
     master_heartbeat_metric.serialize(str);
+    if (external_pool_metric) {
+        external_pool_metric->serialize(str);
+    }
 }
 
 std::string ClientMetric::summary_metrics() {
@@ -207,6 +238,14 @@ void ClientMetric::StartMetricsReportingThread() {
                     report += "\n" + bandwidth_report;
                 }
                 LOG(INFO) << report;
+                if (external_pool_metric) {
+                    std::string snapshot;
+                    external_pool_metric->serialize(snapshot);
+                    if (!snapshot.empty()) {
+                        LOG(INFO) << "External pool metrics snapshot\n"
+                                  << snapshot;
+                    }
+                }
             }
             LOG(INFO) << "Client metrics reporting thread stopped";
         });

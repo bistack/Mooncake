@@ -27,6 +27,7 @@ ExternalPoolDramOnlyScope::~ExternalPoolDramOnlyScope() {
 
 std::vector<ExternalPoolLayerMeta> Client::QueryExternalPoolMeta(
     const std::vector<std::string>& keys, ExternalPoolMetaQueryTiming& timing,
+    const char* master_stage, const char* phase_stage,
     const std::function<bool()>& query_master) {
     struct LookupResult {
         std::vector<ExternalPoolLayerMeta> metadata;
@@ -40,16 +41,31 @@ std::vector<ExternalPoolLayerMeta> Client::QueryExternalPoolMeta(
     auto lookup_state = external_pool_exists_workers_
                             ? std::make_shared<LookupState>()
                             : nullptr;
-    auto lookup = [this,
-                   lookup_state](const std::vector<std::string>& lookup_keys) {
+    auto* metric = GetExternalPoolMetric();
+    auto phase_start = metric ? std::chrono::steady_clock::now()
+                              : std::chrono::steady_clock::time_point{};
+    auto lookup = [this, lookup_state, metric, phase_start](
+                      const std::vector<std::string>& lookup_keys,
+                      bool queued) {
         auto issued = std::chrono::steady_clock::now();
         std::shared_ptr<const std::atomic<bool>> abandoned;
         if (lookup_state) {
             abandoned = {lookup_state, &lookup_state->abandoned};
         }
         auto metadata = ExternalPoolExistsBatch(lookup_keys, abandoned);
-        return LookupResult{std::move(metadata), issued,
-                            std::chrono::steady_clock::now()};
+        const auto done = std::chrono::steady_clock::now();
+        if (metric) {
+            metric->latency_us.observe(
+                {"fbs_meta_lookup"},
+                ExternalPoolMetaQueryTiming::ElapsedUs(issued, done));
+            if (queued) {
+                metric->latency_us.observe(
+                    {"fbs_meta_dispatch"},
+                    ExternalPoolMetaQueryTiming::ElapsedUs(phase_start,
+                                                           issued));
+            }
+        }
+        return LookupResult{std::move(metadata), issued, done};
     };
     std::future<LookupResult> result;
     if (external_pool_exists_workers_) {
@@ -59,7 +75,7 @@ std::vector<ExternalPoolLayerMeta> Client::QueryExternalPoolMeta(
                                                    std::memory_order_relaxed)) {
                     return LookupResult{};
                 }
-                return lookup(keys);
+                return lookup(keys, true);
             });
         // A bounded queue prevents unused lookups from accumulating when
         // the external metadata service is slow.
@@ -68,20 +84,39 @@ std::vector<ExternalPoolLayerMeta> Client::QueryExternalPoolMeta(
             result = task->get_future();
         }
     } else {
-        result = std::async(std::launch::async, lookup, std::cref(keys));
+        result = std::async(std::launch::async, lookup, std::cref(keys), true);
     }
 
     timing.master_issued = std::chrono::steady_clock::now();
     const bool master_all_hit = query_master();
     timing.master_done = std::chrono::steady_clock::now();
+    auto record_phase = [&](bool skipped) {
+        timing.Finalize();
+        RecordExternalPoolMetaTiming(timing);
+        if (!metric) return;
+        const auto phase_us = elapsed_us_since(phase_start);
+        metric->latency_us.observe({master_stage}, timing.master_us);
+        metric->latency_us.observe({phase_stage}, phase_us);
+        metric->batch_keys.observe({phase_stage}, keys.size());
+        if (master_all_hit) {
+            metric->events.inc({"master_all_hit"});
+        }
+        if (skipped) {
+            metric->events.inc({"fbs_meta_result_skipped"});
+        } else {
+            metric->latency_us.observe(
+                {"fbs_meta_after_master"},
+                ExternalPoolMetaQueryTiming::ElapsedUs(timing.master_done,
+                                                       timing.external_done));
+        }
+    };
     if (external_pool_exists_workers_ && master_all_hit &&
         (!result.valid() || result.wait_for(std::chrono::seconds(0)) !=
                                 std::future_status::ready)) {
         lookup_state->abandoned.store(true, std::memory_order_relaxed);
         lookup_state->claimed.store(true, std::memory_order_relaxed);
         timing.external_issued = timing.external_done = timing.master_issued;
-        timing.Finalize();
-        RecordExternalPoolMetaTiming(timing);
+        record_phase(true);
         // Futures from packaged_task do not wait on destruction. The task
         // owns its keys and the client joins all workers during teardown.
         return {};
@@ -92,11 +127,10 @@ std::vector<ExternalPoolLayerMeta> Client::QueryExternalPoolMeta(
         !result.valid() ||
         (lookup_state &&
          !lookup_state->claimed.exchange(true, std::memory_order_relaxed));
-    auto external = lookup_on_caller ? lookup(keys) : result.get();
+    auto external = lookup_on_caller ? lookup(keys, false) : result.get();
     timing.external_issued = external.issued;
     timing.external_done = external.done;
-    timing.Finalize();
-    RecordExternalPoolMetaTiming(timing);
+    record_phase(false);
     return std::move(external.metadata);
 }
 
@@ -108,12 +142,14 @@ std::vector<ExternalPoolMergedKeyMeta> Client::BatchQueryMerged(
     }
     ExternalPoolMetaQueryTiming timing;
     std::vector<tl::expected<QueryResult, ErrorCode>> master_results;
-    auto external_meta = QueryExternalPoolMeta(object_keys, timing, [&] {
-        master_results = BatchQuery(object_keys);
-        return master_results.size() == object_keys.size() &&
-               std::all_of(master_results.begin(), master_results.end(),
-                           [](const auto& entry) { return entry.has_value(); });
-    });
+    auto external_meta = QueryExternalPoolMeta(
+        object_keys, timing, "master_query", "meta_query", [&] {
+            master_results = BatchQuery(object_keys);
+            return master_results.size() == object_keys.size() &&
+                   std::all_of(
+                       master_results.begin(), master_results.end(),
+                       [](const auto& entry) { return entry.has_value(); });
+        });
     external_pool_query_batches_.fetch_add(1, std::memory_order_relaxed);
     external_pool_master_meta_batch_rpcs_.fetch_add(1,
                                                     std::memory_order_relaxed);
@@ -171,6 +207,12 @@ std::vector<ExternalPoolMergedKeyMeta> Client::BatchQueryMerged(
                 }
                 break;
         }
+    }
+    if (auto* metric = GetExternalPoolMetric()) {
+        metric->events.inc({"meta_query_dram_keys"}, dram_selected);
+        metric->events.inc({"meta_query_fbs_keys"}, external_selected);
+        metric->events.inc({"meta_query_miss_keys"}, not_found);
+        metric->events.inc({"meta_query_error_keys"}, none_error);
     }
     LOG(INFO) << "external_pool_read_merge op=batch_query_merged keys="
               << object_keys.size() << " master_rpcs=1"
@@ -276,9 +318,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWithMergedMeta(
         timing.external_done = timing.external_issued;
     }
     timing.Finalize();
-    if (!dram_keys.empty()) {
-        ObserveExternalPoolDataPhase(timing);
-    }
+    ObserveExternalPoolDataPhase(timing, !dram_keys.empty(), !ext_keys.empty());
     for (size_t j = 0; j < ext_keys.size(); ++j) {
         results[ext_indices[j]] = ext_results[j];
     }
@@ -443,12 +483,14 @@ std::vector<tl::expected<bool, ErrorCode>> Client::BatchIsExistExternalPool(
     }
     ExternalPoolMetaQueryTiming timing;
     std::vector<tl::expected<bool, ErrorCode>> response;
-    auto external_meta = QueryExternalPoolMeta(keys, timing, [&] {
-        response = master_client_.BatchExistKey(keys);
-        return response.size() == keys.size() &&
-               std::all_of(response.begin(), response.end(),
-                           [](const auto& entry) { return entry && *entry; });
-    });
+    auto external_meta = QueryExternalPoolMeta(
+        keys, timing, "master_exists", "meta_exists", [&] {
+            response = master_client_.BatchExistKey(keys);
+            return response.size() == keys.size() &&
+                   std::all_of(
+                       response.begin(), response.end(),
+                       [](const auto& entry) { return entry && *entry; });
+        });
     external_pool_master_meta_batch_rpcs_.fetch_add(1,
                                                     std::memory_order_relaxed);
 
@@ -503,6 +545,12 @@ std::vector<tl::expected<bool, ErrorCode>> Client::BatchIsExistExternalPool(
             ++none_error;
             merged.emplace_back(tl::unexpected(decision.error));
         }
+    }
+    if (auto* metric = GetExternalPoolMetric()) {
+        metric->events.inc({"meta_exists_dram_keys"}, dram_selected);
+        metric->events.inc({"meta_exists_fbs_keys"}, external_selected);
+        metric->events.inc({"meta_exists_miss_keys"}, not_found);
+        metric->events.inc({"meta_exists_error_keys"}, none_error);
     }
     LOG(INFO) << "external_pool_read_merge op=batch_is_exist keys="
               << keys.size() << " master_rpcs=1"

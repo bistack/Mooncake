@@ -6711,6 +6711,7 @@ RealClient::batch_get_into_internal(const std::vector<std::string> &keys,
         std::vector<std::string> external_keys;
         std::unordered_map<std::string, std::vector<Slice>> external_slices;
         std::vector<uint64_t> external_sizes;
+        bool has_dram = false;
         for (size_t i = 0; i < keys.size(); ++i) {
             const auto &entry = merged[i];
             if (entry.decision.source == ExternalPoolReadSource::kExternal) {
@@ -6727,6 +6728,7 @@ RealClient::batch_get_into_internal(const std::vector<std::string> &keys,
             } else if (entry.decision.source == ExternalPoolReadSource::kDram &&
                        entry.master_query_result.has_value()) {
                 query_results.emplace_back(*entry.master_query_result);
+                has_dram = true;
             } else {
                 query_results.emplace_back(
                     tl::unexpected(entry.decision.error));
@@ -6806,7 +6808,8 @@ RealClient::batch_get_into_internal(const std::vector<std::string> &keys,
                 }
             }
         }
-        client_->ObserveExternalPoolDataPhase(timing);
+        client_->ObserveExternalPoolDataPhase(timing, has_dram,
+                                              !external_keys.empty());
         LOG(INFO) << "external_pool_read_merge op=batch_get_into keys="
                   << keys.size()
                   << " dram_keys=" << (keys.size() - external_keys.size())
@@ -8850,11 +8853,12 @@ RealClient::batch_get_into_multi_buffers_internal(
     ExternalPoolMetaQueryTiming data_timing;
     std::vector<tl::expected<void, ErrorCode>> external_results;
     std::thread external_get_worker;
+    const bool has_dram = !valid_operations.empty();
     if (external_pool) {
         dram_scope.emplace();
+        data_timing.external_issued = std::chrono::steady_clock::now();
     }
     if (!external_keys.empty()) {
-        data_timing.external_issued = std::chrono::steady_clock::now();
         external_get_worker =
             std::thread([this, &external_keys, &external_slices,
                          &external_results, &data_timing] {
@@ -8862,13 +8866,15 @@ RealClient::batch_get_into_multi_buffers_internal(
                     external_keys, external_slices);
                 data_timing.external_done = std::chrono::steady_clock::now();
             });
-        data_timing.master_issued = std::chrono::steady_clock::now();
     }
 
     // Early return if no valid operations
     if (valid_operations.empty() && valid_local_disk_ops.empty() &&
         external_keys.empty()) {
         return results;
+    }
+    if (external_pool) {
+        data_timing.master_issued = std::chrono::steady_clock::now();
     }
 
     // ---- Memory/NOF replica: existing BatchGet path ----
@@ -9147,8 +9153,10 @@ RealClient::batch_get_into_multi_buffers_internal(
         }
     }
 
-    if (!external_keys.empty()) {
+    if (external_pool) {
         data_timing.master_done = std::chrono::steady_clock::now();
+    }
+    if (!external_keys.empty()) {
         external_get_worker.join();
         data_timing.Finalize();
         for (size_t j = 0; j < external_keys.size(); ++j) {
@@ -9203,7 +9211,6 @@ RealClient::batch_get_into_multi_buffers_internal(
                 }
             }
         }
-        client_->ObserveExternalPoolDataPhase(data_timing);
         LOG(INFO) << "external_pool_read_merge op=batch_get_into_multi keys="
                   << num_keys
                   << " dram_keys=" << (num_keys - external_keys.size())
@@ -9212,6 +9219,13 @@ RealClient::batch_get_into_multi_buffers_internal(
                   << " fallback_external_keys=" << fallback_keys.size()
                   << " data_phase_ms=" << data_timing.meta_phase_us / 1000.0
                   << " data_overlapped=" << (data_timing.overlapped ? 1 : 0);
+    } else if (external_pool) {
+        data_timing.external_done = data_timing.external_issued;
+        data_timing.Finalize();
+    }
+    if (external_pool) {
+        client_->ObserveExternalPoolDataPhase(data_timing, has_dram,
+                                              !external_keys.empty());
     }
 
     return results;

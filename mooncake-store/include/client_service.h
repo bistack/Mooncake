@@ -230,8 +230,8 @@ class Client {
 
     // Records the timing of a data phase (DRAM batch get || external
     // get_batch) so the read telemetry includes data-phase overlap.
-    void ObserveExternalPoolDataPhase(
-        const ExternalPoolMetaQueryTiming& timing);
+    void ObserveExternalPoolDataPhase(const ExternalPoolMetaQueryTiming& timing,
+                                      bool has_dram, bool has_external);
 
     /**
      * @brief Batch query IP addresses for multiple client IDs.
@@ -1227,8 +1227,8 @@ class Client {
     // result was not ready. The master callback runs on the caller's thread.
     std::vector<ExternalPoolLayerMeta> QueryExternalPoolMeta(
         const std::vector<std::string>& keys,
-        ExternalPoolMetaQueryTiming& timing,
-        const std::function<bool()>& query_master);
+        ExternalPoolMetaQueryTiming& timing, const char* master_stage,
+        const char* phase_stage, const std::function<bool()>& query_master);
     // One external get_batch call for all keys with slices. Returns one result
     // per input key aligned with keys.
     std::vector<tl::expected<void, ErrorCode>> ExternalPoolGetBatch(
@@ -1262,6 +1262,9 @@ class Client {
     // Records the timing of one concurrent metadata phase.
     void RecordExternalPoolMetaTiming(
         const ExternalPoolMetaQueryTiming& timing);
+    ExternalPoolMetric* GetExternalPoolMetric() const {
+        return metrics_ ? metrics_->external_pool_metric.get() : nullptr;
+    }
 
     // Client identification
     const UUID client_id_;

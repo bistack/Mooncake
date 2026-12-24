@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <iomanip>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -966,6 +967,17 @@ struct ClientMetricConfig {
     static ClientMetricConfig FromEnvironment();
 };
 
+struct ExternalPoolMetric {
+    explicit ExternalPoolMetric(
+        const std::map<std::string, std::string>& labels);
+    void serialize(std::string& str);
+
+    ylt::metric::hybrid_histogram_1t latency_us;
+    ylt::metric::hybrid_histogram_1t batch_keys;
+    ylt::metric::hybrid_counter_1t events;
+    ylt::metric::hybrid_counter_1t bytes;
+};
+
 struct ClientMetric {
     TransferMetric transfer_metric;
     MasterClientMetric master_client_metric;
@@ -983,6 +995,7 @@ struct ClientMetric {
     // two are told apart by the scrape target's job/instance labels.
     ylt::metric::gauge_t build_info;
     MasterHeartbeatMetric master_heartbeat_metric;
+    std::unique_ptr<ExternalPoolMetric> external_pool_metric;
 
     /**
      * @brief Creates a ClientMetric instance based on environment variables

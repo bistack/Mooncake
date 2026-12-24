@@ -281,8 +281,13 @@ std::vector<ExternalWritebackTask> Client::PullExternalWritebackTasks() {
 std::vector<ExternalWritebackResult> Client::ExecuteExternalWritebackTasks(
     const std::vector<ReceivedExternalWritebackTask>& tasks,
     ThreadPool* writers) {
-    auto run = [this](const ReceivedExternalWritebackTask& entry) {
+    auto* metric = GetExternalPoolMetric();
+    auto run = [this, metric](const ReceivedExternalWritebackTask& entry) {
         const auto& task = entry.task;
+        if (metric) {
+            metric->latency_us.observe({"writeback_queue"},
+                                       elapsed_us_since(entry.received_at));
+        }
         ExternalWritebackResult result;
         result.tenant_id = task.tenant_id;
         result.key = task.key;
@@ -321,7 +326,17 @@ std::vector<ExternalWritebackResult> Client::ExecuteExternalWritebackTasks(
         const std::string tenant =
             task.tenant_id.empty() ? tenant_id() : task.tenant_id;
         std::vector<Slice> slices{{address, task.length}};
+        const auto put_start = metric ? std::chrono::steady_clock::now()
+                                      : std::chrono::steady_clock::time_point{};
         auto status = external_pool_backend_->Put(tenant, task.key, slices);
+        if (metric) {
+            metric->latency_us.observe({"fbs_put_backend"},
+                                       elapsed_us_since(put_start));
+            metric->events.inc({status.ok() ? "fbs_put_ok" : "fbs_put_error"});
+            if (status.ok()) {
+                metric->bytes.inc({"fbs_put"}, task.length);
+            }
+        }
         if (status.ok()) {
             result.success = true;
             VLOG(1) << "External writeback stored key=" << task.key
@@ -386,14 +401,27 @@ std::vector<ExternalPoolLayerMeta> Client::ExternalPoolExistsBatch(
         }
         position_to_unique[i] = it->second;
     }
-    auto query = [this, abandoned](const std::vector<std::string>& sub_keys) {
+    auto* metric = GetExternalPoolMetric();
+    auto query = [this, abandoned,
+                  metric](const std::vector<std::string>& sub_keys) {
         if (abandoned && abandoned->load(std::memory_order_relaxed)) {
             return std::vector<ExternalPoolLayerMeta>(
                 sub_keys.size(), ExternalPoolLayerMeta::Unchecked());
         }
         std::vector<int32_t> exists;
+        const auto backend_start =
+            metric ? std::chrono::steady_clock::now()
+                   : std::chrono::steady_clock::time_point{};
         auto status =
             external_pool_backend_->ExistsBatch(tenant_id(), sub_keys, &exists);
+        if (metric) {
+            metric->latency_us.observe({"fbs_exists_backend"},
+                                       elapsed_us_since(backend_start));
+            metric->batch_keys.observe({"fbs_exists_backend"}, sub_keys.size());
+            if (!status.ok() || exists.size() != sub_keys.size()) {
+                metric->events.inc({"fbs_exists_error"});
+            }
+        }
         external_pool_exists_batch_rpcs_.fetch_add(1,
                                                    std::memory_order_relaxed);
         if (!status.ok()) {
@@ -443,8 +471,17 @@ std::vector<ExternalPoolLayerMeta> Client::ExternalPoolExistsBatch(
                             return query(chunk);
                         });
                 wave.push_back(task->get_future());
-                external_pool_exists_subbatch_workers_->enqueue(
-                    [task] { (*task)(); });
+                const auto enqueued =
+                    metric ? std::chrono::steady_clock::now()
+                           : std::chrono::steady_clock::time_point{};
+                external_pool_exists_subbatch_workers_->enqueue([task, metric,
+                                                                 enqueued] {
+                    if (metric) {
+                        metric->latency_us.observe({"fbs_meta_subbatch_queue"},
+                                                   elapsed_us_since(enqueued));
+                    }
+                    (*task)();
+                });
                 start = end;
             }
             for (auto& chunk : wave) {
@@ -480,6 +517,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::ExternalPoolGetBatch(
         }
         return results;
     }
+    auto* metric = GetExternalPoolMetric();
+    const auto read_start = metric ? std::chrono::steady_clock::now()
+                                   : std::chrono::steady_clock::time_point{};
     std::vector<std::string> unique_keys;
     std::unordered_map<std::string, size_t> key_to_unique;
     std::vector<size_t> position_to_unique(keys.size());
@@ -536,6 +576,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::ExternalPoolGetBatch(
         auto read_batch = [&](const std::vector<std::string>& batch_keys,
                               const std::vector<std::vector<Slice>>&
                                   batch_slices) {
+            const auto stage_start =
+                metric ? std::chrono::steady_clock::now()
+                       : std::chrono::steady_clock::time_point{};
             auto backend_slices = batch_slices;
             std::vector<PinnedStagingPool::Buffer> staging(batch_keys.size());
             std::vector<bool> staged(batch_keys.size(), false);
@@ -543,6 +586,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::ExternalPoolGetBatch(
             size_t pinned_keys = 0;
             size_t direct_keys = 0;
             size_t staged_bytes = 0;
+            size_t requested_bytes = 0;
             for (size_t i = 0; i < batch_slices.size(); ++i) {
                 size_t total = 0;
                 bool has_device_destination = false;
@@ -553,6 +597,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::ExternalPoolGetBatch(
                     }
                     total += slice.size;
                 }
+                requested_bytes += total;
                 if (!has_device_destination || total == 0) {
                     continue;
                 }
@@ -579,6 +624,10 @@ std::vector<tl::expected<void, ErrorCode>> Client::ExternalPoolGetBatch(
                         << batch_keys[i] << ", bytes=" << total;
                 }
             }
+            if (metric) {
+                metric->latency_us.observe({"fbs_stage_prepare"},
+                                           elapsed_us_since(stage_start));
+            }
             if (staged_keys > 0) {
                 LOG(INFO) << "external_pool_read_stage op=get_batch keys="
                           << staged_keys << " direct_keys=" << direct_keys
@@ -587,12 +636,22 @@ std::vector<tl::expected<void, ErrorCode>> Client::ExternalPoolGetBatch(
                           << " total_keys=" << batch_keys.size();
             }
             std::vector<ExternalPoolGetResult> item_results;
+            const auto backend_start =
+                metric ? std::chrono::steady_clock::now()
+                       : std::chrono::steady_clock::time_point{};
             auto status = external_pool_backend_->GetBatch(
                 tenant_id(), batch_keys, backend_slices, &item_results);
+            if (metric) {
+                metric->latency_us.observe({"fbs_get_backend"},
+                                           elapsed_us_since(backend_start));
+            }
             external_pool_get_batch_rpcs_.fetch_add(1,
                                                     std::memory_order_relaxed);
             std::vector<tl::expected<void, ErrorCode>> statuses(
                 batch_keys.size());
+            uint64_t copy_us = 0;
+            size_t copied_bytes = 0;
+            size_t copied_keys = 0;
             if (!status.ok()) {
                 LOG(WARNING) << "External pool get_batch failed keys="
                              << batch_keys.size() << ", error="
@@ -606,6 +665,10 @@ std::vector<tl::expected<void, ErrorCode>> Client::ExternalPoolGetBatch(
                     if (i < item_results.size() &&
                         item_results[i].code == ErrorCode::OK) {
                         if (staged[i]) {
+                            const auto copy_start =
+                                metric
+                                    ? std::chrono::steady_clock::now()
+                                    : std::chrono::steady_clock::time_point{};
                             size_t offset = 0;
                             bool copied = true;
                             for (const auto& slice : batch_slices[i]) {
@@ -625,6 +688,11 @@ std::vector<tl::expected<void, ErrorCode>> Client::ExternalPoolGetBatch(
                                     break;
                                 }
                                 offset += slice.size;
+                            }
+                            if (metric) {
+                                copy_us += elapsed_us_since(copy_start);
+                                copied_bytes += offset;
+                                ++copied_keys;
                             }
                             if (!copied) {
                                 statuses[i] =
@@ -647,6 +715,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::ExternalPoolGetBatch(
                     }
                 }
             }
+            const auto release_start =
+                metric ? std::chrono::steady_clock::now()
+                       : std::chrono::steady_clock::time_point{};
             for (size_t i = 0; i < staging.size(); ++i) {
                 if (!staged[i]) {
                     continue;
@@ -657,6 +728,39 @@ std::vector<tl::expected<void, ErrorCode>> Client::ExternalPoolGetBatch(
                     pinned_buffer_pool_->Release(
                         std::move(staging[i].fallback));
                 }
+            }
+            if (metric) {
+                if (staged_keys > 0) {
+                    metric->latency_us.observe({"fbs_stage_release"},
+                                               elapsed_us_since(release_start));
+                    metric->events.inc({"fbs_stage_keys"}, staged_keys);
+                    metric->events.inc({"fbs_direct_slot_keys"}, direct_keys);
+                    metric->events.inc({"fbs_pageable_keys"},
+                                       staged_keys - pinned_keys);
+                }
+                if (copied_keys > 0) {
+                    metric->latency_us.observe({"fbs_h2d"}, copy_us);
+                    metric->bytes.inc({"fbs_h2d"}, copied_bytes);
+                }
+                metric->batch_keys.observe({"fbs_get_backend"},
+                                           batch_keys.size());
+                metric->bytes.inc({"fbs_get_requested"}, requested_bytes);
+                size_t missing_keys = 0;
+                size_t failed_keys = 0;
+                for (const auto& result : statuses) {
+                    if (!result) {
+                        if (result.error() == ErrorCode::OBJECT_NOT_FOUND) {
+                            ++missing_keys;
+                        } else {
+                            ++failed_keys;
+                        }
+                    }
+                }
+                metric->events.inc(
+                    {"fbs_get_hit_keys"},
+                    batch_keys.size() - missing_keys - failed_keys);
+                metric->events.inc({"fbs_get_miss_keys"}, missing_keys);
+                metric->events.inc({"fbs_get_error_keys"}, failed_keys);
             }
             return statuses;
         };
@@ -684,6 +788,11 @@ std::vector<tl::expected<void, ErrorCode>> Client::ExternalPoolGetBatch(
             } else {
                 results[i] = unique_statuses[position_to_unique[i]];
             }
+        }
+        if (metric) {
+            metric->latency_us.observe({"fbs_get_logical"},
+                                       elapsed_us_since(read_start));
+            metric->batch_keys.observe({"fbs_get_logical"}, unique_keys.size());
         }
         return results;
     }
@@ -736,10 +845,23 @@ void Client::RecordExternalPoolMetaTiming(
 }
 
 void Client::ObserveExternalPoolDataPhase(
-    const ExternalPoolMetaQueryTiming& timing) {
-    if (timing.overlapped) {
+    const ExternalPoolMetaQueryTiming& timing, bool has_dram,
+    bool has_external) {
+    if (timing.overlapped && has_dram && has_external) {
         external_pool_data_phase_overlaps_.fetch_add(1,
                                                      std::memory_order_relaxed);
+    }
+    if (auto* metric = GetExternalPoolMetric()) {
+        if (has_dram) {
+            metric->latency_us.observe({"read_dram_lane"}, timing.master_us);
+        }
+        if (has_external) {
+            metric->latency_us.observe({"read_fbs_lane"}, timing.external_us);
+        }
+        if (has_dram || has_external) {
+            metric->latency_us.observe({"read_initial_phase"},
+                                       timing.meta_phase_us);
+        }
     }
 }
 

@@ -705,8 +705,12 @@ class ExternalPoolReadMergeTest : public ::testing::Test {
         ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder().build()));
         started_ = true;
         fake_ = std::make_shared<FakeExternalPoolBackend>();
+        const char* metric_env = "MOONCAKE_EXTERNAL_POOL_METRICS";
+        const auto saved_metric = SaveEnv(metric_env);
+        setenv(metric_env, "1", 1);
         runtime_ = CreateRuntime("127.0.0.1:19131", master_.master_address(),
                                  16 * 1024 * 1024);
+        RestoreEnv(metric_env, saved_metric);
         ASSERT_NE(runtime_.client, nullptr);
         ASSERT_NE(runtime_.segment_ptr, nullptr);
         ASSERT_FALSE(runtime_.client->HasExternalPoolBackend());
@@ -869,6 +873,15 @@ TEST_F(ExternalPoolDramFastPathTest, AllHitsReturnWhileFbsIsBlocked) {
     ASSERT_EQ(read.size(), 1u);
     ASSERT_TRUE(read[0].has_value()) << toString(read[0].error());
     EXPECT_EQ(buffer, external_payload);
+
+    const auto metrics = runtime_.client->SerializeMetrics();
+    ASSERT_TRUE(metrics);
+    EXPECT_NE(metrics->find("event=\"fbs_meta_result_skipped\"} 2\n"),
+              std::string::npos);
+    EXPECT_NE(metrics->find("event=\"meta_exists_fbs_keys\"} 1\n"),
+              std::string::npos);
+    EXPECT_NE(metrics->find("stage=\"fbs_meta_after_master\"} 1\n"),
+              std::string::npos);
 }
 
 TEST_F(ExternalPoolReadMergeTest, BoundedReadsKeepOrderAndDuplicateResults) {
@@ -897,6 +910,17 @@ TEST_F(ExternalPoolReadMergeTest, BoundedReadsKeepOrderAndDuplicateResults) {
     EXPECT_EQ(results.back().error(), ErrorCode::INVALID_PARAMS);
     for (size_t i = 0; i < 4; ++i)
         EXPECT_EQ(data[i], MakePayload(4096, 11 + i));
+    const auto metrics = runtime_.client->SerializeMetrics();
+    ASSERT_TRUE(metrics);
+    EXPECT_NE(metrics->find("stage=\"fbs_get_backend\"} 3\n"),
+              std::string::npos);
+    EXPECT_NE(metrics->find("stage=\"fbs_get_logical\"} 5\n"),
+              std::string::npos);
+    EXPECT_NE(metrics->find("event=\"fbs_get_hit_keys\"} 4\n"),
+              std::string::npos);
+    EXPECT_NE(metrics->find("event=\"fbs_get_miss_keys\"} 1\n"),
+              std::string::npos);
+    EXPECT_EQ(metrics->find("stage=\"fbs_h2d\""), std::string::npos);
 }
 
 TEST_F(ExternalPoolReadMergeTest, ReadMergeCoversAllHitCombinationsAndErrors) {
