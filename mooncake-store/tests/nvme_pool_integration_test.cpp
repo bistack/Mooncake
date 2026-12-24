@@ -1935,9 +1935,14 @@ TEST_F(ExternalPoolWritebackTest, EagerWritebackLandsAndKeepsDram) {
     EXPECT_EQ(tasks[0].timeout_ms, 1000u);
     EXPECT_EQ(Pending(), 0u);
     EXPECT_EQ(InFlight(), 1u);
+    EXPECT_FALSE(service->GetExternalPoolReplica(key, TenantId::Default()));
 
     Notify(tasks[0], true, "");
     EXPECT_EQ(InFlight(), 0u);
+    auto replica = service->GetExternalPoolReplica(key, TenantId::Default());
+    ASSERT_TRUE(replica);
+    EXPECT_EQ(replica->object_size, kObjectSize);
+    EXPECT_EQ(replica->writeback_token, tasks[0].token);
     // Landed: DRAM kept and unpinned, no task, no longer queued.
     EXPECT_TRUE(ObjectValid(key));
     EXPECT_EQ(MemoryReplicas(key), 1u);
@@ -1954,6 +1959,9 @@ TEST_F(ExternalPoolWritebackTest, EagerWritebackLandsAndKeepsDram) {
     Evict();
     EXPECT_FALSE(ObjectValid(key));
     EXPECT_EQ(MemoryReplicas(key), 0u);
+    replica = service->GetExternalPoolReplica(key, TenantId::Default());
+    ASSERT_TRUE(replica);
+    EXPECT_EQ(replica->writeback_token, tasks[0].token);
     EXPECT_EQ(Pending(), 0u);
     EXPECT_TRUE(Heartbeat().empty());
 }
@@ -1970,6 +1978,7 @@ TEST_F(ExternalPoolWritebackTest, EagerWritebackFailureRetriesOnceOnEviction) {
     auto tasks = Heartbeat();
     ASSERT_EQ(tasks.size(), 1u);
     Notify(tasks[0], false, "injected first attempt failure");
+    EXPECT_FALSE(service->GetExternalPoolReplica(key_a, TenantId::Default()));
     EXPECT_TRUE(ObjectValid(key_a));
     EXPECT_EQ(MemoryReplicas(key_a), 1u);
     EXPECT_EQ(MemoryReplicaRefcnt(key_a), 0);
@@ -1986,6 +1995,10 @@ TEST_F(ExternalPoolWritebackTest, EagerWritebackFailureRetriesOnceOnEviction) {
     Notify(tasks[0], true, "");
     EXPECT_FALSE(ObjectValid(key_a));
     EXPECT_EQ(MemoryReplicas(key_a), 0u);
+    const auto retried_replica =
+        service->GetExternalPoolReplica(key_a, TenantId::Default());
+    ASSERT_TRUE(retried_replica);
+    EXPECT_EQ(retried_replica->writeback_token, tasks[0].token);
 
     // --- Unreported, then the retry also fails.
     const std::string key_b = "wb-eager-unreported";
@@ -2062,10 +2075,14 @@ TEST_F(ExternalPoolWritebackTest, UpsertAfterLandedWritebackQueuesAgain) {
     ASSERT_EQ(tasks.size(), 1u);
     Notify(tasks[0], true, "");
     ASSERT_EQ(WritebackState(key), route::ExternalWritebackState::kLanded);
+    ASSERT_TRUE(service->GetExternalPoolReplica(key, TenantId::Default()));
 
     auto start = service->UpsertStart(client_id, key, TenantId::Default(),
                                       kObjectSize, SingleReplica());
     ASSERT_TRUE(start.has_value()) << toString(start.error());
+    EXPECT_FALSE(service->GetExternalPoolReplica(key, TenantId::Default()));
+    Notify(tasks[0], true, "");
+    EXPECT_FALSE(service->GetExternalPoolReplica(key, TenantId::Default()));
     // New contents are being written: nothing is queued until they publish.
     EXPECT_NE(WritebackState(key), route::ExternalWritebackState::kLanded);
     EXPECT_EQ(Pending(), 0u);
@@ -2076,6 +2093,14 @@ TEST_F(ExternalPoolWritebackTest, UpsertAfterLandedWritebackQueuesAgain) {
     EXPECT_EQ(WritebackState(key), route::ExternalWritebackState::kEagerActive);
     EXPECT_TRUE(OffloadingTaskPresent(key));
     EXPECT_EQ(MemoryReplicas(key), 1u);
+    auto fresh_tasks = Heartbeat();
+    ASSERT_EQ(fresh_tasks.size(), 1u);
+    EXPECT_NE(fresh_tasks[0].token, tasks[0].token);
+    Notify(fresh_tasks[0], true, "");
+    const auto replica =
+        service->GetExternalPoolReplica(key, TenantId::Default());
+    ASSERT_TRUE(replica);
+    EXPECT_EQ(replica->writeback_token, fresh_tasks[0].token);
 }
 
 // One batch in flight per client: the heartbeat hands out nothing more until

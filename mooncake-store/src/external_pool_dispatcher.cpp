@@ -53,17 +53,24 @@ std::vector<ExternalWritebackTask> ExternalPoolTaskDispatcher::TakePending(
     return tasks;
 }
 
-void ExternalPoolTaskDispatcher::Acknowledge(const UUID& client_id,
-                                             uint64_t token) {
+std::optional<uint64_t> ExternalPoolTaskDispatcher::Acknowledge(
+    const UUID& client_id, uint64_t token) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = queues_.find(client_id);
     if (it == queues_.end()) {
-        return;
+        return std::nullopt;
     }
-    it->second.in_flight.erase(token);
+    auto& in_flight = it->second.in_flight;
+    auto entry = in_flight.find(token);
+    if (entry == in_flight.end()) {
+        return std::nullopt;
+    }
+    const uint64_t length = entry->second.task.length;
+    in_flight.erase(entry);
     if (it->second.empty()) {
         queues_.erase(it);
     }
+    return length;
 }
 
 std::vector<ExternalWritebackTask> ExternalPoolTaskDispatcher::TakeAllTasks(

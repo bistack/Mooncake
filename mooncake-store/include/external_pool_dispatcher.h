@@ -52,9 +52,9 @@ class ExternalPoolTaskDispatcher {
         const UUID& client_id, size_t max_tasks, size_t max_in_flight,
         Clock::time_point now, std::chrono::milliseconds timeout);
 
-    // Removes an in-flight task once its result was reported. A no-op when
-    // the token is unknown (already reported, cancelled or reaped).
-    void Acknowledge(const UUID& client_id, uint64_t token);
+    // Removes an in-flight task once its result was reported, returning the
+    // dispatched payload size. An unknown token has no effect.
+    std::optional<uint64_t> Acknowledge(const UUID& client_id, uint64_t token);
 
     // Removes and returns every pending and in-flight task for the client
     // (client offboarding).

@@ -19,6 +19,37 @@ void ClearExternalTask(ObjectMetadata& metadata, route::ObjectState& state) {
 }
 }  // namespace
 
+std::optional<MasterService::ExternalPoolReplicaInfo>
+MasterService::GetExternalPoolReplica(const std::string& key,
+                                      const TenantId& tenant_id) const {
+    if (!external_pool_config_.enabled) {
+        return std::nullopt;
+    }
+    std::lock_guard lock(external_pool_replicas_mutex_);
+    const auto tenant =
+        external_pool_replicas_.find(ResolveRequestTenantId(tenant_id));
+    if (tenant == external_pool_replicas_.end()) {
+        return std::nullopt;
+    }
+    const auto replica = tenant->second.find(key);
+    if (replica == tenant->second.end()) {
+        return std::nullopt;
+    }
+    return replica->second;
+}
+
+void MasterService::ForgetExternalPoolReplica(const TenantId& tenant_id,
+                                              const std::string& key) {
+    if (!external_pool_config_.enabled) {
+        return;
+    }
+    std::lock_guard lock(external_pool_replicas_mutex_);
+    const auto tenant = external_pool_replicas_.find(tenant_id);
+    if (tenant != external_pool_replicas_.end()) {
+        tenant->second.erase(key);
+    }
+}
+
 auto MasterService::ExternalPoolHeartbeat(const UUID& client_id)
     -> tl::expected<std::vector<ExternalWritebackTask>, ErrorCode> {
     if (!external_pool_config_.enabled) {
@@ -223,10 +254,6 @@ auto MasterService::NotifyExternalPoolWriteback(
     }
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     for (const auto& result : results) {
-        // The report ends the task's in-flight tracking whether or not the
-        // object still matches: a late report for a stale token is ignored
-        // below and never affects a later retry's token.
-        external_pool_dispatcher_.Acknowledge(client_id, result.token);
         const TenantId tenant_id = enable_multi_tenants_
                                        ? TenantId(result.tenant_id)
                                        : TenantId::Default();
@@ -247,6 +274,16 @@ auto MasterService::NotifyExternalPoolWriteback(
                          << result.key << ", token=" << result.token
                          << ", client_id=" << client_id;
             continue;
+        }
+        // Record only a dispatched write whose token and owner match the
+        // current object. Keep the existing writeback state transitions.
+        const auto size =
+            external_pool_dispatcher_.Acknowledge(client_id, result.token);
+        if (size && result.success) {
+            std::lock_guard lock(external_pool_replicas_mutex_);
+            external_pool_replicas_[object_id.tenant_id].insert_or_assign(
+                object_id.user_key,
+                ExternalPoolReplicaInfo{*size, result.token});
         }
         const auto phase = state.external_writeback_state();
         if (phase == route::ExternalWritebackState::kRetryActive) {

@@ -100,6 +100,12 @@ class WrappedMasterService {
     tl::expected<GetReplicaListResponse, ErrorCode> GetReplicaListForAdmin(
         const std::string& key, const std::string& tenant_id = "default");
 
+    std::optional<MasterService::ExternalPoolReplicaInfo>
+    GetExternalPoolReplica(const std::string& key,
+                           const TenantId& tenant_id) const {
+        return master_service_.GetExternalPoolReplica(key, tenant_id);
+    }
+
     tl::expected<std::vector<Replica::Descriptor>, ErrorCode> PutStart(
         const UUID& client_id, const std::string& key,
         const uint64_t slice_length, const ReplicateConfig& config,

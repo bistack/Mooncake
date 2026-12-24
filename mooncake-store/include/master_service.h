@@ -419,6 +419,16 @@ class MasterService {
     BatchGetReplicaListForAdmin(const std::vector<std::string>& keys,
                                 const TenantId& tenant_id);
 
+    struct ExternalPoolReplicaInfo {
+        uint64_t object_size;
+        uint64_t writeback_token;
+    };
+
+    // Last confirmed FBS copy for this key in this master process. The
+    // catalog is independent of DRAM residency and of the serving read path.
+    std::optional<ExternalPoolReplicaInfo> GetExternalPoolReplica(
+        const std::string& key, const TenantId& tenant_id) const;
+
     /**
      * @brief Start a put operation for an object
      * @param[out] replica_list Vector to store replica information for the
@@ -1618,6 +1628,8 @@ class MasterService {
     size_t ReleaseExternalPoolSourceLocked(MetadataAccessorRW& accessor,
                                            const ObjectIdentity& object_id,
                                            ReplicaID source_id);
+    void ForgetExternalPoolReplica(const TenantId& tenant_id,
+                                   const std::string& key);
     // Reaps external writeback tasks whose deadline passed: first attempts
     // keep DRAM and mark the single retry due; retries release the source
     // replica (fallback when the client never reports).
@@ -2153,6 +2165,13 @@ class MasterService {
     NoFSegmentManager nof_segment_manager_;
     const ExternalPoolConfig external_pool_config_;
     ExternalPoolTaskDispatcher external_pool_dispatcher_;
+    // FBS owns the physical copy and can expire it independently. No buffer
+    // allocator or DRAM eviction index holds these entries.
+    mutable std::mutex external_pool_replicas_mutex_;
+    std::unordered_map<TenantId,
+                       std::unordered_map<std::string, ExternalPoolReplicaInfo>,
+                       TenantIdHash>
+        external_pool_replicas_;
     BufferAllocatorType memory_allocator_type_;
     const AllocationStrategyType allocation_strategy_type_;
     std::shared_ptr<AllocationStrategy> allocation_strategy_;

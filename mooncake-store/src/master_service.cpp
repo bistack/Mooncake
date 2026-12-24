@@ -5215,6 +5215,7 @@ auto MasterService::InsertMetadata(
                      std::move(committed_soft_pin_timeout),
                      config.with_hard_pin, config.data_type, group_id,
                      tenant_id, key, residency_affinity_id);
+    ForgetExternalPoolReplica(tenant_id, key);
     auto& metadata = accessor.Get();
     metadata.BeginSessionTag(config.SessionId(), eligible_replica_ids);
     metadata.BeginSoftPinAction(soft_pin_request,
@@ -6281,6 +6282,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                     metadata.HasReplica(&Replica::fn_is_dfs_replica);
                 if (metadata.TotalLength() == slice_length && !has_read_lease &&
                     !has_bucket_dfs_replica && !restore_missing_bucket_dfs) {
+                    ForgetExternalPoolReplica(object_id.tenant_id, key);
                     metadata.client_id = client_id;
                     metadata.put_start_time = now;
 

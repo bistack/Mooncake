@@ -1137,6 +1137,11 @@ struct HttpLocalDiskReplicaInfo {
              transport_endpoint);
 };
 
+struct HttpExternalPoolReplicaInfo {
+    uint64_t object_size = 0;
+    YLT_REFL(HttpExternalPoolReplicaInfo, object_size);
+};
+
 struct HttpBatchQueryKeyResult {
     bool ok{false};
     std::optional<std::string> error;
@@ -1144,9 +1149,10 @@ struct HttpBatchQueryKeyResult {
     std::optional<std::vector<HttpDiskReplicaInfo>> disk_values;
     std::optional<std::vector<HttpLocalDiskReplicaInfo>> local_disk_values;
     std::optional<std::vector<AllocatedBuffer::Descriptor>> nof_values;
+    std::optional<HttpExternalPoolReplicaInfo> external_pool_replica;
 };
 YLT_REFL(HttpBatchQueryKeyResult, ok, error, values, disk_values,
-         local_disk_values, nof_values);
+         local_disk_values, nof_values, external_pool_replica);
 
 struct HttpBatchQueryKeysResponse {
     bool success{false};
@@ -1184,6 +1190,12 @@ void MasterAdminServer::HandleBatchQueryKeys(
         for (size_t i = 0; i < n; ++i) {
             const auto& result = results[i];
             HttpBatchQueryKeyResult item;
+            // A confirmed external copy can outlive every ordinary replica.
+            if (auto replica = service->GetExternalPoolReplica(
+                    keys[i], TenantId::Default())) {
+                item.external_pool_replica =
+                    HttpExternalPoolReplicaInfo{replica->object_size};
+            }
             if (!result.has_value()) {
                 item.error = toString(result.error());
                 payload.data.emplace(keys[i], std::move(item));
