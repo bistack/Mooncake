@@ -1218,11 +1218,11 @@ class Client {
     std::vector<ExternalWritebackResult> ExecuteExternalWritebackTasks(
         const std::vector<ReceivedExternalWritebackTask>& tasks,
         ThreadPool* writers);
-    // One external exists_batch call for the whole key list (duplicates are
-    // collapsed to one batch entry and fanned back out). Returns one layer
-    // outcome per input key.
+    // Deduplicate across the request and fan out results to input order.
+    // When enabled, large lookups use bounded concurrent plugin calls.
     std::vector<ExternalPoolLayerMeta> ExternalPoolExistsBatch(
-        const std::vector<std::string>& keys);
+        const std::vector<std::string>& keys,
+        const std::shared_ptr<const std::atomic<bool>>& abandoned = {});
     // Returns an empty result if the master hit every key and the external
     // result was not ready. The master callback runs on the caller's thread.
     std::vector<ExternalPoolLayerMeta> QueryExternalPoolMeta(
@@ -1325,6 +1325,7 @@ class Client {
     std::shared_ptr<StorageBackend> storage_backend_;
     std::shared_ptr<DistributedStorageBackend> dfs_storage_backend_;
     std::shared_ptr<ExternalPoolBackend> external_pool_backend_;
+    std::unique_ptr<ThreadPool> external_pool_exists_subbatch_workers_;
     std::unique_ptr<ThreadPool> external_pool_exists_workers_;
     std::atomic<bool> external_pool_worker_running_{false};
     std::thread external_pool_worker_;

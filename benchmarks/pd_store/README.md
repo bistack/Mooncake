@@ -59,3 +59,11 @@ lookup can be skipped. Lookups already inside the plugin run to completion.
 If a DRAM data read subsequently fails, the client can still fetch the key
 from FBS. The `external_meta_skipped` log field counts batches for which
 the caller did not consume an FBS metadata result.
+
+With `MOONCAKE_EXTERNAL_POOL_SPLIT_EXISTS_BATCH=1`, an external metadata
+lookup deduplicates its keys and splits lists larger than 1024 keys. At most
+two sub-batches run concurrently on each client's sub-batch workers. Small
+lookups use the regular plugin call. A failed sub-batch applies its error to
+its own keys. If the master satisfies the whole lookup via the fast path,
+sub-batches still waiting to start can be skipped. This setting controls
+metadata lookup independently of the external data read batch size.

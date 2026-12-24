@@ -33,19 +33,30 @@ std::vector<ExternalPoolLayerMeta> Client::QueryExternalPoolMeta(
         std::chrono::steady_clock::time_point issued;
         std::chrono::steady_clock::time_point done;
     };
-    auto lookup = [this](const std::vector<std::string>& lookup_keys) {
+    struct LookupState {
+        std::atomic<bool> claimed{false};
+        std::atomic<bool> abandoned{false};
+    };
+    auto lookup_state = external_pool_exists_workers_
+                            ? std::make_shared<LookupState>()
+                            : nullptr;
+    auto lookup = [this,
+                   lookup_state](const std::vector<std::string>& lookup_keys) {
         auto issued = std::chrono::steady_clock::now();
-        auto metadata = ExternalPoolExistsBatch(lookup_keys);
+        std::shared_ptr<const std::atomic<bool>> abandoned;
+        if (lookup_state) {
+            abandoned = {lookup_state, &lookup_state->abandoned};
+        }
+        auto metadata = ExternalPoolExistsBatch(lookup_keys, abandoned);
         return LookupResult{std::move(metadata), issued,
                             std::chrono::steady_clock::now()};
     };
     std::future<LookupResult> result;
-    std::shared_ptr<std::atomic<bool>> lookup_claimed;
     if (external_pool_exists_workers_) {
-        lookup_claimed = std::make_shared<std::atomic<bool>>(false);
         auto task = std::make_shared<std::packaged_task<LookupResult()>>(
-            [lookup, keys, lookup_claimed] {
-                if (lookup_claimed->exchange(true, std::memory_order_relaxed)) {
+            [lookup, keys, lookup_state] {
+                if (lookup_state->claimed.exchange(true,
+                                                   std::memory_order_relaxed)) {
                     return LookupResult{};
                 }
                 return lookup(keys);
@@ -66,7 +77,8 @@ std::vector<ExternalPoolLayerMeta> Client::QueryExternalPoolMeta(
     if (external_pool_exists_workers_ && master_all_hit &&
         (!result.valid() || result.wait_for(std::chrono::seconds(0)) !=
                                 std::future_status::ready)) {
-        lookup_claimed->store(true, std::memory_order_relaxed);
+        lookup_state->abandoned.store(true, std::memory_order_relaxed);
+        lookup_state->claimed.store(true, std::memory_order_relaxed);
         timing.external_issued = timing.external_done = timing.master_issued;
         timing.Finalize();
         RecordExternalPoolMetaTiming(timing);
@@ -78,8 +90,8 @@ std::vector<ExternalPoolLayerMeta> Client::QueryExternalPoolMeta(
     // speculative job has not started. It need not queue behind unused work.
     const bool lookup_on_caller =
         !result.valid() ||
-        (lookup_claimed &&
-         !lookup_claimed->exchange(true, std::memory_order_relaxed));
+        (lookup_state &&
+         !lookup_state->claimed.exchange(true, std::memory_order_relaxed));
     auto external = lookup_on_caller ? lookup(keys) : result.get();
     timing.external_issued = external.issued;
     timing.external_done = external.done;

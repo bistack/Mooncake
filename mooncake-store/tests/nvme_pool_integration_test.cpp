@@ -514,11 +514,12 @@ class FakeExternalPoolBackend : public ExternalPoolBackend {
                                    const std::vector<std::string>& keys,
                                    std::vector<int32_t>* exists) override {
         (void)tenant_id;
-        if (exists_gate_.valid()) exists_gate_.wait();
         int delay_ms = 0;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             ++exists_batch_calls_;
+            max_exists_batch_size_ =
+                std::max(max_exists_batch_size_, keys.size());
             for (const auto& key : keys) {
                 ++exists_calls_[key];
                 auto it = exists_delay_ms_.find(key);
@@ -527,6 +528,7 @@ class FakeExternalPoolBackend : public ExternalPoolBackend {
                 }
             }
         }
+        if (exists_gate_.valid()) exists_gate_.wait();
         if (delay_ms > 0) {
             std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
         }
@@ -633,6 +635,11 @@ class FakeExternalPoolBackend : public ExternalPoolBackend {
         exists_gate_ = std::move(gate);
     }
 
+    size_t MaxExistsBatchSize() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return max_exists_batch_size_;
+    }
+
     void SetExistsError(const std::string& key, ErrorCode code) {
         std::lock_guard<std::mutex> lock(mutex_);
         exists_errors_[key] = code;
@@ -679,6 +686,7 @@ class FakeExternalPoolBackend : public ExternalPoolBackend {
     std::unordered_map<std::string, uint64_t> exists_calls_;
     std::unordered_map<std::string, uint64_t> get_calls_;
     uint64_t exists_batch_calls_ = 0;
+    size_t max_exists_batch_size_ = 0;
     std::shared_future<void> exists_gate_;
     uint64_t get_batch_calls_ = 0;
     uint64_t put_calls_ = 0;
@@ -742,6 +750,60 @@ class ExternalPoolDramFastPathTest : public ExternalPoolReadMergeTest {
         RestoreEnv(name, saved);
     }
 };
+
+class ExternalPoolSplitExistsTest : public ExternalPoolDramFastPathTest {
+   protected:
+    void SetUp() override {
+        const char* name = "MOONCAKE_EXTERNAL_POOL_SPLIT_EXISTS_BATCH";
+        auto saved = SaveEnv(name);
+        setenv(name, "1", 1);
+        ExternalPoolDramFastPathTest::SetUp();
+        RestoreEnv(name, saved);
+    }
+};
+
+TEST_F(ExternalPoolSplitExistsTest, CapsAndRunsTwoSubbatchesInParallel) {
+    std::vector<std::string> keys;
+    for (size_t i = 0; i < 2049; ++i) {
+        keys.push_back("split-" + std::to_string(i));
+    }
+    fake_->PutObject(keys[0], "first hit");
+    fake_->PutObject(keys.back(), "last hit");
+    fake_->SetExistsError(keys[1024], ErrorCode::RPC_TIMEOUT);
+    keys.push_back(keys.front());
+    keys.push_back(keys[1024]);
+
+    std::promise<void> fbs_ready;
+    fake_->SetExistsGate(fbs_ready.get_future().share());
+    auto exists = std::async(std::launch::async, [&] {
+        return runtime_.client->BatchIsExist(keys);
+    });
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (fake_->ExistsBatchCalls() < 2 &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    // Both initial sub-batches must be inside the plugin at the same time.
+    EXPECT_EQ(fake_->ExistsBatchCalls(), 2u);
+    fbs_ready.set_value();
+
+    const auto result = exists.get();
+    ASSERT_EQ(result.size(), keys.size());
+    EXPECT_EQ(fake_->ExistsBatchCalls(), 3u);
+    EXPECT_EQ(fake_->MaxExistsBatchSize(), 1024u);
+    EXPECT_EQ(fake_->ExistsCalls(keys.front()), 1u);
+    EXPECT_EQ(fake_->ExistsCalls(keys[1024]), 1u);
+    EXPECT_TRUE(result[0].value_or(false));
+    ASSERT_TRUE(result[1].has_value());
+    EXPECT_FALSE(*result[1]);
+    ASSERT_FALSE(result[1024].has_value());
+    EXPECT_EQ(result[1024].error(), ErrorCode::RPC_TIMEOUT);
+    EXPECT_TRUE(result[2048].value_or(false));
+    EXPECT_TRUE(result[2049].value_or(false));
+    ASSERT_FALSE(result[2050].has_value());
+    EXPECT_EQ(result[2050].error(), ErrorCode::RPC_TIMEOUT);
+}
 
 TEST_F(ExternalPoolDramFastPathTest, AllHitsReturnWhileFbsIsBlocked) {
     constexpr size_t kSize = 4096;

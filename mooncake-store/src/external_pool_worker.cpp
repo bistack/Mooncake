@@ -30,6 +30,8 @@ namespace {
 // that supports RDMA direct read registers the slab once as its read pool.
 // Plugins that ignore the hint keep the existing staged read path.
 constexpr const char* kStagePoolEnv = "MOONCAKE_NVME_POOL_STAGE_POOL";
+constexpr size_t kExistsSubbatchKeys = 1024;
+constexpr size_t kParallelExistsSubbatches = 2;
 
 std::shared_ptr<ExternalPoolBackend> OpenBackendWithStagePool(
     const ExternalPoolConfig& config, PinnedStagingPool* stage_pool,
@@ -79,6 +81,12 @@ void Client::SetExternalPoolBackend(
             std::getenv("MOONCAKE_EXTERNAL_POOL_DRAM_FAST_PATH");
         fast_path != nullptr && std::string_view(fast_path) == "1") {
         external_pool_exists_workers_ = std::make_unique<ThreadPool>(2);
+    }
+    if (const char* split =
+            std::getenv("MOONCAKE_EXTERNAL_POOL_SPLIT_EXISTS_BATCH");
+        split != nullptr && std::string_view(split) == "1") {
+        external_pool_exists_subbatch_workers_ =
+            std::make_unique<ThreadPool>(kParallelExistsSubbatches);
     }
     external_pool_backend_ = std::move(backend);
     LOG(INFO) << "External NVMe pool backend configured: name="
@@ -358,14 +366,14 @@ std::vector<ExternalWritebackResult> Client::ExecuteExternalWritebackTasks(
 }
 
 std::vector<ExternalPoolLayerMeta> Client::ExternalPoolExistsBatch(
-    const std::vector<std::string>& keys) {
-    std::vector<ExternalPoolLayerMeta> metas(keys.size(),
-                                             ExternalPoolLayerMeta::NotFound());
+    const std::vector<std::string>& keys,
+    const std::shared_ptr<const std::atomic<bool>>& abandoned) {
     if (!external_pool_backend_ || keys.empty()) {
-        return metas;
+        return std::vector<ExternalPoolLayerMeta>(
+            keys.size(), ExternalPoolLayerMeta::NotFound());
     }
-    // The plugin batch call is one request for all keys; duplicate keys are
-    // collapsed into a single batch entry and fanned back out.
+    // Deduplicate before partitioning, including keys repeated across
+    // sub-batch boundaries.
     std::vector<std::string> unique_keys;
     std::unordered_map<std::string, size_t> key_to_unique;
     std::vector<size_t> position_to_unique(keys.size());
@@ -378,28 +386,83 @@ std::vector<ExternalPoolLayerMeta> Client::ExternalPoolExistsBatch(
         }
         position_to_unique[i] = it->second;
     }
-    std::vector<int32_t> exists;
-    auto status =
-        external_pool_backend_->ExistsBatch(tenant_id(), unique_keys, &exists);
-    external_pool_exists_batch_rpcs_.fetch_add(1, std::memory_order_relaxed);
-    if (!status.ok()) {
-        LOG(WARNING) << "External pool exists_batch failed keys="
-                     << unique_keys.size() << ", error="
-                     << (status.message.empty() ? toString(status.code)
-                                                : status.message);
-        for (auto& meta : metas) {
-            meta = ExternalPoolLayerMeta::Error(status.code);
+    auto query = [this, abandoned](const std::vector<std::string>& sub_keys) {
+        if (abandoned && abandoned->load(std::memory_order_relaxed)) {
+            return std::vector<ExternalPoolLayerMeta>(
+                sub_keys.size(), ExternalPoolLayerMeta::Unchecked());
         }
-        return metas;
+        std::vector<int32_t> exists;
+        auto status =
+            external_pool_backend_->ExistsBatch(tenant_id(), sub_keys, &exists);
+        external_pool_exists_batch_rpcs_.fetch_add(1,
+                                                   std::memory_order_relaxed);
+        if (!status.ok()) {
+            LOG(WARNING) << "External pool exists_batch failed keys="
+                         << sub_keys.size() << ", error="
+                         << (status.message.empty() ? toString(status.code)
+                                                    : status.message);
+            return std::vector<ExternalPoolLayerMeta>(
+                sub_keys.size(), ExternalPoolLayerMeta::Error(status.code));
+        }
+        std::vector<ExternalPoolLayerMeta> result;
+        result.reserve(sub_keys.size());
+        for (size_t i = 0; i < sub_keys.size(); ++i) {
+            result.push_back(
+                i >= exists.size()
+                    ? ExternalPoolLayerMeta::Error(ErrorCode::INTERNAL_ERROR)
+                    : (exists[i] ? ExternalPoolLayerMeta::Hit()
+                                 : ExternalPoolLayerMeta::NotFound()));
+        }
+        return result;
+    };
+
+    std::vector<ExternalPoolLayerMeta> unique_meta;
+    if (external_pool_exists_subbatch_workers_ &&
+        unique_keys.size() > kExistsSubbatchKeys) {
+        // Submit a bounded wave per logical batch. This leaves the workers
+        // available to other lookups between waves and bounds queued work.
+        using SubbatchResult = std::vector<ExternalPoolLayerMeta>;
+        unique_meta.reserve(unique_keys.size());
+        for (size_t start = 0; start < unique_keys.size();) {
+            if (abandoned && abandoned->load(std::memory_order_relaxed)) {
+                return std::vector<ExternalPoolLayerMeta>(
+                    keys.size(), ExternalPoolLayerMeta::Unchecked());
+            }
+            std::vector<std::future<SubbatchResult>> wave;
+            wave.reserve(kParallelExistsSubbatches);
+            for (size_t n = 0;
+                 n < kParallelExistsSubbatches && start < unique_keys.size();
+                 ++n) {
+                const size_t end =
+                    std::min(start + kExistsSubbatchKeys, unique_keys.size());
+                auto task =
+                    std::make_shared<std::packaged_task<SubbatchResult()>>(
+                        [query, chunk = std::vector<std::string>(
+                                    unique_keys.begin() + start,
+                                    unique_keys.begin() + end)] {
+                            return query(chunk);
+                        });
+                wave.push_back(task->get_future());
+                external_pool_exists_subbatch_workers_->enqueue(
+                    [task] { (*task)(); });
+                start = end;
+            }
+            for (auto& chunk : wave) {
+                auto result = chunk.get();
+                unique_meta.insert(unique_meta.end(), result.begin(),
+                                   result.end());
+            }
+        }
+    } else {
+        unique_meta = query(unique_keys);
     }
-    for (size_t i = 0; i < keys.size(); ++i) {
-        const size_t uidx = position_to_unique[i];
-        if (uidx < exists.size()) {
-            metas[i] = exists[uidx] != 0 ? ExternalPoolLayerMeta::Hit()
-                                         : ExternalPoolLayerMeta::NotFound();
-        } else {
-            metas[i] = ExternalPoolLayerMeta::Error(ErrorCode::INTERNAL_ERROR);
-        }
+    if (unique_keys.size() == keys.size()) {
+        return unique_meta;
+    }
+    std::vector<ExternalPoolLayerMeta> metas;
+    metas.reserve(keys.size());
+    for (const size_t index : position_to_unique) {
+        metas.push_back(unique_meta[index]);
     }
     return metas;
 }
