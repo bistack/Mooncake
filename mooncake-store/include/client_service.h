@@ -1223,12 +1223,13 @@ class Client {
     std::vector<ExternalPoolLayerMeta> ExternalPoolExistsBatch(
         const std::vector<std::string>& keys,
         const std::shared_ptr<const std::atomic<bool>>& abandoned = {});
-    // Returns an empty result if the master hit every key and the external
-    // result was not ready. The master callback runs on the caller's thread.
+    // Returns an empty result when every key hit Master and no FBS result
+    // was needed. Otherwise results are aligned with the input keys.
     std::vector<ExternalPoolLayerMeta> QueryExternalPoolMeta(
         const std::vector<std::string>& keys,
         ExternalPoolMetaQueryTiming& timing, const char* master_stage,
-        const char* phase_stage, const std::function<bool()>& query_master);
+        const char* phase_stage, const std::function<bool()>& query_master,
+        const std::function<bool(size_t)>& master_hit);
     // One external get_batch call for all keys with slices. Returns one result
     // per input key aligned with keys.
     std::vector<tl::expected<void, ErrorCode>> ExternalPoolGetBatch(
@@ -1328,6 +1329,7 @@ class Client {
     std::shared_ptr<StorageBackend> storage_backend_;
     std::shared_ptr<DistributedStorageBackend> dfs_storage_backend_;
     std::shared_ptr<ExternalPoolBackend> external_pool_backend_;
+    bool external_pool_meta_miss_only_ = false;
     std::unique_ptr<ThreadPool> external_pool_exists_subbatch_workers_;
     std::unique_ptr<ThreadPool> external_pool_exists_workers_;
     std::atomic<bool> external_pool_worker_running_{false};

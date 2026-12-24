@@ -28,7 +28,8 @@ ExternalPoolDramOnlyScope::~ExternalPoolDramOnlyScope() {
 std::vector<ExternalPoolLayerMeta> Client::QueryExternalPoolMeta(
     const std::vector<std::string>& keys, ExternalPoolMetaQueryTiming& timing,
     const char* master_stage, const char* phase_stage,
-    const std::function<bool()>& query_master) {
+    const std::function<bool()>& query_master,
+    const std::function<bool(size_t)>& master_hit) {
     struct LookupResult {
         std::vector<ExternalPoolLayerMeta> metadata;
         std::chrono::steady_clock::time_point issued;
@@ -58,6 +59,7 @@ std::vector<ExternalPoolLayerMeta> Client::QueryExternalPoolMeta(
             metric->latency_us.observe(
                 {"fbs_meta_lookup"},
                 ExternalPoolMetaQueryTiming::ElapsedUs(issued, done));
+            metric->batch_keys.observe({"fbs_meta_lookup"}, lookup_keys.size());
             if (queued) {
                 metric->latency_us.observe(
                     {"fbs_meta_dispatch"},
@@ -67,6 +69,70 @@ std::vector<ExternalPoolLayerMeta> Client::QueryExternalPoolMeta(
         }
         return LookupResult{std::move(metadata), issued, done};
     };
+    auto query_master_timed = [&] {
+        timing.master_issued = std::chrono::steady_clock::now();
+        const bool all_hit = query_master();
+        timing.master_done = std::chrono::steady_clock::now();
+        return all_hit;
+    };
+    auto record_phase = [&](bool master_all_hit, bool skipped) {
+        timing.Finalize();
+        RecordExternalPoolMetaTiming(timing);
+        if (!metric) return;
+        const auto phase_us = elapsed_us_since(phase_start);
+        metric->latency_us.observe({master_stage}, timing.master_us);
+        metric->latency_us.observe({phase_stage}, phase_us);
+        metric->batch_keys.observe({phase_stage}, keys.size());
+        if (master_all_hit) {
+            metric->events.inc({"master_all_hit"});
+        }
+        if (skipped) {
+            metric->events.inc({"fbs_meta_result_skipped"});
+        } else {
+            metric->latency_us.observe(
+                {"fbs_meta_after_master"},
+                ExternalPoolMetaQueryTiming::ElapsedUs(timing.master_done,
+                                                       timing.external_done));
+        }
+    };
+    if (external_pool_meta_miss_only_) {
+        // Treat Master errors as unresolved and let FBS serve those keys.
+        // Preserve each input position, including duplicate keys.
+        std::vector<size_t> unresolved;
+        if (!query_master_timed()) {
+            for (size_t i = 0; i < keys.size(); ++i) {
+                if (!master_hit(i)) unresolved.push_back(i);
+            }
+        }
+        if (unresolved.empty()) {
+            timing.external_issued = timing.external_done = timing.master_done;
+            record_phase(true, true);
+            if (metric)
+                metric->events.inc({"fbs_meta_filtered_keys"}, keys.size());
+            return {};
+        }
+        std::vector<std::string> subset;
+        if (unresolved.size() < keys.size()) {
+            subset.reserve(unresolved.size());
+            for (const size_t i : unresolved) subset.push_back(keys[i]);
+        }
+        auto external = lookup(subset.empty() ? keys : subset, false);
+        timing.external_issued = external.issued;
+        timing.external_done = external.done;
+        if (metric) {
+            metric->events.inc({"fbs_meta_filtered_keys"},
+                               keys.size() - unresolved.size());
+        }
+        record_phase(false, false);
+        if (subset.empty()) return std::move(external.metadata);
+        std::vector<ExternalPoolLayerMeta> aligned(
+            keys.size(), ExternalPoolLayerMeta::Unchecked());
+        for (size_t i = 0; i < unresolved.size(); ++i) {
+            aligned[unresolved[i]] = external.metadata[i];
+        }
+        return aligned;
+    }
+
     std::future<LookupResult> result;
     if (external_pool_exists_workers_) {
         auto task = std::make_shared<std::packaged_task<LookupResult()>>(
@@ -87,36 +153,14 @@ std::vector<ExternalPoolLayerMeta> Client::QueryExternalPoolMeta(
         result = std::async(std::launch::async, lookup, std::cref(keys), true);
     }
 
-    timing.master_issued = std::chrono::steady_clock::now();
-    const bool master_all_hit = query_master();
-    timing.master_done = std::chrono::steady_clock::now();
-    auto record_phase = [&](bool skipped) {
-        timing.Finalize();
-        RecordExternalPoolMetaTiming(timing);
-        if (!metric) return;
-        const auto phase_us = elapsed_us_since(phase_start);
-        metric->latency_us.observe({master_stage}, timing.master_us);
-        metric->latency_us.observe({phase_stage}, phase_us);
-        metric->batch_keys.observe({phase_stage}, keys.size());
-        if (master_all_hit) {
-            metric->events.inc({"master_all_hit"});
-        }
-        if (skipped) {
-            metric->events.inc({"fbs_meta_result_skipped"});
-        } else {
-            metric->latency_us.observe(
-                {"fbs_meta_after_master"},
-                ExternalPoolMetaQueryTiming::ElapsedUs(timing.master_done,
-                                                       timing.external_done));
-        }
-    };
+    const bool master_all_hit = query_master_timed();
     if (external_pool_exists_workers_ && master_all_hit &&
         (!result.valid() || result.wait_for(std::chrono::seconds(0)) !=
                                 std::future_status::ready)) {
         lookup_state->abandoned.store(true, std::memory_order_relaxed);
         lookup_state->claimed.store(true, std::memory_order_relaxed);
         timing.external_issued = timing.external_done = timing.master_issued;
-        record_phase(true);
+        record_phase(true, true);
         // Futures from packaged_task do not wait on destruction. The task
         // owns its keys and the client joins all workers during teardown.
         return {};
@@ -130,7 +174,7 @@ std::vector<ExternalPoolLayerMeta> Client::QueryExternalPoolMeta(
     auto external = lookup_on_caller ? lookup(keys, false) : result.get();
     timing.external_issued = external.issued;
     timing.external_done = external.done;
-    record_phase(false);
+    record_phase(master_all_hit, false);
     return std::move(external.metadata);
 }
 
@@ -143,12 +187,16 @@ std::vector<ExternalPoolMergedKeyMeta> Client::BatchQueryMerged(
     ExternalPoolMetaQueryTiming timing;
     std::vector<tl::expected<QueryResult, ErrorCode>> master_results;
     auto external_meta = QueryExternalPoolMeta(
-        object_keys, timing, "master_query", "meta_query", [&] {
+        object_keys, timing, "master_query", "meta_query",
+        [&] {
             master_results = BatchQuery(object_keys);
             return master_results.size() == object_keys.size() &&
                    std::all_of(
                        master_results.begin(), master_results.end(),
                        [](const auto& entry) { return entry.has_value(); });
+        },
+        [&](size_t i) {
+            return i < master_results.size() && master_results[i].has_value();
         });
     external_pool_query_batches_.fetch_add(1, std::memory_order_relaxed);
     external_pool_master_meta_batch_rpcs_.fetch_add(1,
@@ -406,19 +454,24 @@ Client::BatchGetPreQueriedExternalPool(
     // Only reached with a backend set (see the dispatch point).
     std::vector<ExternalPoolMergedKeyMeta> merged(object_keys.size());
     ExternalPoolMetaQueryTiming timing;
-    std::vector<ExternalPoolLayerMeta> external_meta(
-        object_keys.size(), ExternalPoolLayerMeta::NotFound());
-    timing.external_issued = std::chrono::steady_clock::now();
-    external_meta = ExternalPoolExistsBatch(object_keys);
-    timing.external_done = std::chrono::steady_clock::now();
-    timing.master_issued = timing.external_issued;
-    timing.master_done = timing.external_done;
-    timing.Finalize();
-    RecordExternalPoolMetaTiming(timing);
+    std::vector<ExternalPoolLayerMeta> external_meta;
+    if (!external_pool_meta_miss_only_) {
+        timing.external_issued = std::chrono::steady_clock::now();
+        external_meta = ExternalPoolExistsBatch(object_keys);
+        timing.external_done = std::chrono::steady_clock::now();
+        timing.master_issued = timing.external_issued;
+        timing.master_done = timing.external_done;
+        timing.Finalize();
+        RecordExternalPoolMetaTiming(timing);
+    } else if (auto* metric = GetExternalPoolMetric()) {
+        metric->events.inc({"fbs_meta_filtered_keys"}, object_keys.size());
+    }
     size_t both_hit = 0;
     for (size_t i = 0; i < object_keys.size(); ++i) {
         auto& entry = merged[i];
-        entry.external = external_meta[i];
+        entry.external = external_meta.empty()
+                             ? ExternalPoolLayerMeta::Unchecked()
+                             : external_meta[i];
         // Pre-queried overload: every passed QueryResult is a Master hit, so
         // the merge always resolves to DRAM; an external hit only serves as
         // the fallback when the DRAM data read fails.
@@ -434,7 +487,7 @@ Client::BatchGetPreQueriedExternalPool(
     }
     LOG(INFO) << "external_pool_read_merge op=batch_get_prequeried keys="
               << object_keys.size() << " master_rpcs=0"
-              << " external_exists_batch_rpcs=1"
+              << " external_exists_batch_rpcs=" << !external_meta.empty()
               << " dram_selected=" << object_keys.size()
               << " external_selected=0 both_hit=" << both_hit
               << " not_found=0 none_error=0";
@@ -484,12 +537,16 @@ std::vector<tl::expected<bool, ErrorCode>> Client::BatchIsExistExternalPool(
     ExternalPoolMetaQueryTiming timing;
     std::vector<tl::expected<bool, ErrorCode>> response;
     auto external_meta = QueryExternalPoolMeta(
-        keys, timing, "master_exists", "meta_exists", [&] {
+        keys, timing, "master_exists", "meta_exists",
+        [&] {
             response = master_client_.BatchExistKey(keys);
             return response.size() == keys.size() &&
                    std::all_of(
                        response.begin(), response.end(),
                        [](const auto& entry) { return entry && *entry; });
+        },
+        [&](size_t i) {
+            return i < response.size() && response[i] && *response[i];
         });
     external_pool_master_meta_batch_rpcs_.fetch_add(1,
                                                     std::memory_order_relaxed);

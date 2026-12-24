@@ -766,6 +766,80 @@ class ExternalPoolSplitExistsTest : public ExternalPoolDramFastPathTest {
     }
 };
 
+class ExternalPoolMetaMissOnlyTest : public ExternalPoolReadMergeTest {
+   protected:
+    void SetUp() override {
+        const char* name = "MOONCAKE_EXTERNAL_POOL_META_MISS_ONLY";
+        const auto saved = SaveEnv(name);
+        setenv(name, "1", 1);
+        ExternalPoolReadMergeTest::SetUp();
+        RestoreEnv(name, saved);
+    }
+};
+
+TEST_F(ExternalPoolMetaMissOnlyTest, QueriesOnlyUnresolvedKeys) {
+    constexpr size_t kSize = 4096;
+    ReplicateConfig config;
+    config.replica_num = 1;
+    ASSERT_TRUE(
+        PutWithRetry(runtime_, "dram-a", MakePayload(kSize, 1), config));
+    ASSERT_TRUE(
+        PutWithRetry(runtime_, "dram-b", MakePayload(kSize, 2), config));
+    const auto fbs_payload = MakePayload(kSize, 3);
+    fake_->PutObject("dram-b", fbs_payload);
+    fake_->PutObject("fbs", MakePayload(kSize, 4));
+    const std::vector<std::string> hit{"dram-a", "dram-b"};
+    const auto exists = runtime_.client->BatchIsExist(hit);
+    ASSERT_EQ(exists.size(), hit.size());
+    EXPECT_TRUE(exists[0].value_or(false));
+    EXPECT_TRUE(exists[1].value_or(false));
+    const auto all_hit = runtime_.client->BatchQueryMerged(hit);
+    ASSERT_EQ(all_hit.size(), hit.size());
+    EXPECT_EQ(all_hit[1].external.state, ExternalPoolMetaState::kUnchecked);
+    EXPECT_EQ(fake_->ExistsBatchCalls(), 0u);
+
+    const std::vector<std::string> keys{"fbs", "dram-a", "missing", "dram-b",
+                                        "fbs"};
+    const auto mixed_exists = runtime_.client->BatchIsExist(keys);
+    ASSERT_EQ(mixed_exists.size(), keys.size());
+    for (size_t i : {0, 1, 3, 4}) EXPECT_TRUE(mixed_exists[i].value_or(false));
+    ASSERT_TRUE(mixed_exists[2]);
+    EXPECT_FALSE(*mixed_exists[2]);
+    const auto mixed = runtime_.client->BatchQueryMerged(keys);
+    ASSERT_EQ(mixed.size(), keys.size());
+    EXPECT_EQ(mixed[0].decision.source, ExternalPoolReadSource::kExternal);
+    EXPECT_EQ(mixed[1].decision.source, ExternalPoolReadSource::kDram);
+    EXPECT_EQ(mixed[2].decision.error, ErrorCode::OBJECT_NOT_FOUND);
+    EXPECT_EQ(mixed[3].external.state, ExternalPoolMetaState::kUnchecked);
+    EXPECT_EQ(mixed[4].decision.source, ExternalPoolReadSource::kExternal);
+    EXPECT_EQ(fake_->ExistsBatchCalls(), 2u);
+    EXPECT_EQ(fake_->ExistsCalls("fbs"), 2u);
+    EXPECT_EQ(fake_->ExistsCalls("missing"), 2u);
+    EXPECT_EQ(fake_->ExistsCalls("dram-a"), 0u);
+    EXPECT_EQ(fake_->ExistsCalls("dram-b"), 0u);
+
+    // A usable replica can disappear after metadata resolution, including in
+    // the pre-queried API. The unchecked key falls back to FBS data directly.
+    std::vector<QueryResult> stale;
+    stale.emplace_back(
+        std::vector<Replica::Descriptor>{},
+        std::chrono::steady_clock::now() + std::chrono::minutes(1));
+    std::string buffer(kSize, '\0');
+    std::unordered_map<std::string, std::vector<Slice>> slices{
+        {"dram-b", {{buffer.data(), buffer.size()}}}};
+    const auto read = runtime_.client->BatchGet({"dram-b"}, stale, slices);
+    ASSERT_EQ(read.size(), 1u);
+    ASSERT_TRUE(read[0].has_value()) << toString(read[0].error());
+    EXPECT_EQ(buffer, fbs_payload);
+    EXPECT_EQ(fake_->ExistsBatchCalls(), 2u);
+    EXPECT_EQ(fake_->GetCalls("dram-b"), 1u);
+
+    const auto metrics = runtime_.client->SerializeMetrics();
+    ASSERT_TRUE(metrics);
+    EXPECT_NE(metrics->find("event=\"fbs_meta_filtered_keys\"} 9\n"),
+              std::string::npos);
+}
+
 TEST_F(ExternalPoolSplitExistsTest, CapsAndRunsTwoSubbatchesInParallel) {
     std::vector<std::string> keys;
     for (size_t i = 0; i < 2049; ++i) {
@@ -1247,7 +1321,9 @@ TEST_F(ExternalPoolReadMergeTest, ParallelMetaQueryOverlapsAcrossLayers) {
     }
 }
 
-TEST(ExternalPoolReadFailTest, MasterLayerFailureIsExplicit) {
+class ExternalPoolReadFailTest : public ::testing::TestWithParam<bool> {};
+
+TEST_P(ExternalPoolReadFailTest, MasterLayerFailureIsExplicit) {
     const EnvValue saved_lib = SaveEnv("MOONCAKE_NVME_POOL_LIB");
     const EnvValue saved_params = SaveEnv("MOONCAKE_NVME_POOL_PARAMS");
     const EnvValue saved_enabled = SaveEnv("MOONCAKE_EXTERNAL_POOL_ENABLED");
@@ -1262,7 +1338,11 @@ TEST(ExternalPoolReadFailTest, MasterLayerFailureIsExplicit) {
     ASSERT_NE(runtime.client, nullptr);
     ASSERT_NE(runtime.segment_ptr, nullptr);
     auto fake = std::make_shared<FakeExternalPoolBackend>();
+    const char* miss_only = "MOONCAKE_EXTERNAL_POOL_META_MISS_ONLY";
+    const auto saved_miss_only = SaveEnv(miss_only);
+    setenv(miss_only, GetParam() ? "1" : "0", 1);
     runtime.client->SetExternalPoolBackend(fake);
+    RestoreEnv(miss_only, saved_miss_only);
 
     constexpr size_t kSize = 4096;
     const std::string payload = MakePayload(kSize, 0x71);
@@ -1319,6 +1399,9 @@ TEST(ExternalPoolReadFailTest, MasterLayerFailureIsExplicit) {
     RestoreEnv("MOONCAKE_NVME_POOL_PARAMS", saved_params);
     RestoreEnv("MOONCAKE_EXTERNAL_POOL_ENABLED", saved_enabled);
 }
+
+INSTANTIATE_TEST_SUITE_P(MetadataModes, ExternalPoolReadFailTest,
+                         ::testing::Bool());
 
 TEST_F(ExternalPoolReadMergeTest, BatchOfOneAndMultiKeyUseTheSameBatchPath) {
     constexpr size_t kSize = 4096;

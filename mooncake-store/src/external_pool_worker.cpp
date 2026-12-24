@@ -77,9 +77,14 @@ void Client::SetExternalPoolBackend(
     if (!backend) {
         return;
     }
+    if (const char* miss_only =
+            std::getenv("MOONCAKE_EXTERNAL_POOL_META_MISS_ONLY")) {
+        external_pool_meta_miss_only_ = std::string_view(miss_only) == "1";
+    }
     if (const char* fast_path =
             std::getenv("MOONCAKE_EXTERNAL_POOL_DRAM_FAST_PATH");
-        fast_path != nullptr && std::string_view(fast_path) == "1") {
+        !external_pool_meta_miss_only_ && fast_path != nullptr &&
+        std::string_view(fast_path) == "1") {
         external_pool_exists_workers_ = std::make_unique<ThreadPool>(2);
     }
     if (const char* split =
@@ -90,7 +95,9 @@ void Client::SetExternalPoolBackend(
     }
     external_pool_backend_ = std::move(backend);
     LOG(INFO) << "External NVMe pool backend configured: name="
-              << external_pool_backend_->name() << ", heartbeat_ms="
+              << external_pool_backend_->name()
+              << ", meta_miss_only=" << external_pool_meta_miss_only_
+              << ", heartbeat_ms="
               << external_pool_heartbeat_interval_ms_.load();
     external_pool_worker_running_.store(true, std::memory_order_release);
     external_pool_worker_ = std::thread(&Client::ExternalPoolWorkerLoop, this);
